@@ -13,6 +13,7 @@ import {
   Plus,
   RotateCw,
   Scan,
+  ScanLine,
   SlidersHorizontal,
   Sparkles,
   SwitchCamera,
@@ -185,6 +186,20 @@ export function ControlDock({
             >
               <SwitchCamera className="h-3.5 w-3.5 text-cyan-400" />
               <span>{facingMode === 'environment' ? 'Back Cam' : 'Front Cam'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onConfigChange({ edgesOnlyMode: !config.edgesOnlyMode })}
+              title="Test mode: reconstruct and render only wall edges, room corners, and lights"
+              className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                config.edgesOnlyMode
+                  ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
+                  : 'border-white/15 bg-white/5 text-slate-300 hover:bg-white/10'
+              }`}
+            >
+              <ScanLine className="h-3.5 w-3.5 text-cyan-400" />
+              <span>{config.edgesOnlyMode ? 'Edges Only On' : 'Edges Only'}</span>
             </button>
 
             {isRunning && (
@@ -454,17 +469,41 @@ export function ControlDock({
           {activeTab === 'tune' && (
             <div className="flex flex-col gap-2.5">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-2">
-                <label className="flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={config.useNeuralDepth}
-                    onChange={(e) =>
-                      onConfigChange({ useNeuralDepth: e.target.checked })
-                    }
-                    className="h-3.5 w-3.5 accent-cyan-400"
-                  />
-                  <span>Neural-MVS Depth (Depth Anything V2 + ICP)</span>
-                </label>
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.useNeuralDepth}
+                      onChange={(e) =>
+                        onConfigChange({ useNeuralDepth: e.target.checked })
+                      }
+                      className="h-3.5 w-3.5 accent-cyan-400"
+                    />
+                    <span>Neural-MVS Depth (Depth Anything V2 + ICP)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.requireContourFit}
+                      onChange={(e) =>
+                        onConfigChange({ requireContourFit: e.target.checked })
+                      }
+                      className="h-3.5 w-3.5 accent-emerald-400"
+                    />
+                    <span>Contour Fit Gate</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={config.edgesOnlyMode}
+                      onChange={(e) =>
+                        onConfigChange({ edgesOnlyMode: e.target.checked })
+                      }
+                      className="h-3.5 w-3.5 accent-cyan-400"
+                    />
+                    <span>Edges Only (Walls & Lights)</span>
+                  </label>
+                </div>
                 <span className="text-[11px] text-slate-400 font-mono-tabular">
                   {!config.useNeuralDepth
                     ? 'Geometric CV active'
@@ -481,7 +520,7 @@ export function ControlDock({
                     : 'Waiting for feed'}
                 </span>
               </div>
-              <div className="grid grid-cols-2 gap-x-5 gap-y-2.5 sm:grid-cols-3 lg:grid-cols-6">
+              <div className="grid grid-cols-2 gap-x-5 gap-y-2.5 sm:grid-cols-3 lg:grid-cols-7">
               <label className="flex flex-col gap-1">
                 <div className="flex items-center justify-between text-xs text-slate-300">
                   <span>Depth Relief</span>
@@ -597,6 +636,26 @@ export function ControlDock({
                   value={config.objectDepthCutoff}
                   onChange={(e) =>
                     onConfigChange({ objectDepthCutoff: parseFloat(e.target.value) })
+                  }
+                  className="spatial-slider w-full"
+                />
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <div className="flex items-center justify-between text-xs text-slate-300">
+                  <span>Min Edge Fit</span>
+                  <span className="font-mono-tabular text-cyan-300">
+                    {Math.round(config.minContourFit * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min="0.35"
+                  max="0.85"
+                  step="0.05"
+                  value={config.minContourFit}
+                  onChange={(e) =>
+                    onConfigChange({ minContourFit: parseFloat(e.target.value) })
                   }
                   className="spatial-slider w-full"
                 />

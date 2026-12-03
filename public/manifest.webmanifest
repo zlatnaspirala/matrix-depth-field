@@ -1,7 +1,7 @@
 {
   "name": "matrix-depth-field",
   "short_name": "matrix-depth-field",
-  "description": "Real-time browser Neural-MVS 3D scanner combining Depth Anything V2, MUSt3R-inspired ICP alignment, COLMAP/OpenMVS/AliceVision geometric fusion, and Spark 2D Gaussian Splatting.",
+  "description": "Real-time browser Neural-MVS 3D scanner combining Depth Anything V2, MUSt3R-inspired ICP alignment, COLMAP/AliceVision geometric fusion, and Spark 2D Gaussian Splatting.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#080a0f",

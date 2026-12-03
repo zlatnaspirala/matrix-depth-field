@@ -19,10 +19,10 @@ const ARCHITECTURE_CREDITS = [
     url: 'https://github.com/naver/must3r',
   },
   {
-    name: 'COLMAP + OpenMVS App',
-    author: 'Johannes Schönberger · cDc / OpenMVS · yeicor',
-    role: 'Pinhole SfM kinematics, MAD outlier-rejected optical flow, silhouette flying-pixel & grazing-angle filtering, and TSDF free-space ray carving.',
-    url: 'https://github.com/yeicor/colmap-openmvs-app',
+    name: 'COLMAP',
+    author: 'Johannes Schönberger · ETH Zurich (BSD-3-Clause)',
+    role: 'Pinhole Structure-from-Motion kinematics, MAD outlier-rejected optical flow, and multi-view depth-consistency & silhouette edge culling.',
+    url: 'https://github.com/colmap/colmap',
   },
   {
     name: 'AliceVision / Meshroom',
@@ -93,8 +93,8 @@ export function AboutModal({ open, onClose }: AboutModalProps) {
           <p className="text-slate-400">
             Rather than relying on uncalibrated single-frame clouds, each frame is paired strictly by
             timestamp with Depth Anything V2 disparity, fitted into a unified metric scale, aligned
-            via MUSt3R-style 6-DoF Point-to-Plane ICP, filtered and carved with OpenMVS/AliceVision
-            visibility rules, and rendered as oriented 2D Gaussian surfels in Spark.
+            via MUSt3R-style 6-DoF Point-to-Plane ICP, filtered with COLMAP/AliceVision
+            multi-view consistency checks, and rendered as oriented 2D Gaussian surfels in Spark.
           </p>
         </div>
 

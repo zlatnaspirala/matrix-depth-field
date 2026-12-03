@@ -12,7 +12,12 @@ export type CameraSourceState =
   | 'denied'
   | 'error';
 
-export type ScanHealthStatus = 'idle' | 'good' | 'too_fast' | 'bad_position';
+export type ScanHealthStatus =
+  | 'idle'
+  | 'good'
+  | 'too_fast'
+  | 'bad_position'
+  | 'contour_mismatch';
 
 export interface TrackingHealth {
   status: ScanHealthStatus;
@@ -87,6 +92,7 @@ export interface FrameSnapshot {
   height: number;
   rgba: Uint8ClampedArray;
   luma: Float32Array;
+  contourMask: Uint8Array;
   pose: CameraPose;
   gyroUsed: boolean;
   contourCount: number;
@@ -133,6 +139,9 @@ export interface ScanConfig {
   showRoomBounds: boolean;
   showCameraPath: boolean;
   useNeuralDepth: boolean;
+  edgesOnlyMode: boolean;
+  requireContourFit: boolean;
+  minContourFit: number;
 }
 
 export type NeuralDepthStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -157,6 +166,10 @@ export interface SpatialStats {
   cubeCellCount: number;
   contourCellCount: number;
   alignmentResidualCm: number;
+  contourFitScore: number;
+  contourAcceptedCount: number;
+  contourRejectedCount: number;
+  anchoredEdgeCount: number;
   roomDimensions: RoomDimensions | null;
 }
 

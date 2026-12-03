@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import type { GyroReading } from '../types/scanner';
 
 interface DeviceOrientationEventWithPermission {
@@ -8,6 +9,14 @@ interface DeviceMotionEventWithPermission {
   requestPermission?: () => Promise<'granted' | 'denied'>;
 }
 
+const _zee = new THREE.Vector3(0, 0, 1);
+const _euler = new THREE.Euler();
+const _q0 = new THREE.Quaternion();
+const _q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5)); // -PI/2 around X
+const _qCurrent = new THREE.Quaternion();
+const _qRelative = new THREE.Quaternion();
+const _outEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+
 export function isMobileBrowser(): boolean {
   if (typeof window === 'undefined') return false;
   const coarse = window.matchMedia?.('(pointer: coarse)')?.matches ?? false;
@@ -17,13 +26,16 @@ export function isMobileBrowser(): boolean {
   return coarse || ua;
 }
 
-function shortestAngleDiffDeg(next: number, prev: number): number {
-  return ((next - prev + 540) % 360) - 180;
+function shortestAngleDiffRad(next: number, prev: number): number {
+  let d = next - prev;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
 }
 
 /**
- * Mobile browser gyroscope + rotation-rate tracker using DeviceOrientationEvent
- * and DeviceMotionEvent with continuous yaw unwrapping and iOS permission handling.
+ * Mobile browser gyroscope + rotation-rate tracker using exact W3C DeviceOrientation
+ * quaternion conversion (singularity-free when holding phone upright) + continuous yaw unwrap.
  */
 export class MobileGyroTracker {
   private reading: GyroReading = {
@@ -37,10 +49,9 @@ export class MobileGyroTracker {
 
   private listening = false;
   private hasBaseline = false;
-  private prevAlpha = 0;
-  private unwrappedYawDeg = 0;
-  private basePitchDeg = 0;
-  private baseRollDeg = 0;
+  private baseQuatInv = new THREE.Quaternion();
+  private prevRelYaw = 0;
+  private unwrappedYaw = 0;
   private lastEventTs = 0;
   private hasMotionRotationRate = false;
   private onUpdate?: (reading: GyroReading) => void;
@@ -58,7 +69,8 @@ export class MobileGyroTracker {
 
   resetBaseline(): void {
     this.hasBaseline = false;
-    this.unwrappedYawDeg = 0;
+    this.prevRelYaw = 0;
+    this.unwrappedYaw = 0;
     this.reading.yaw = 0;
     this.reading.pitch = 0;
     this.reading.roll = 0;
@@ -115,55 +127,53 @@ export class MobileGyroTracker {
     if (event.alpha === null || event.beta === null || event.gamma === null) return;
 
     const now = performance.now();
-    const alpha = event.alpha; // 0..360 compass/yaw around Z
-    const beta = event.beta; // -180..180 front/back tilt
-    const gamma = event.gamma; // -90..90 left/right tilt
+    const degToRad = Math.PI / 180;
+    const alpha = event.alpha * degToRad;
+    const beta = event.beta * degToRad;
+    const gamma = event.gamma * degToRad;
+    const orient = (window.screen?.orientation?.angle ?? 0) * degToRad;
 
-    // Compensate for portrait vs landscape mobile hold
-    const screenAngle = window.screen?.orientation?.angle ?? 0;
-    let rawPitch = beta;
-    let rawRoll = gamma;
-    if (screenAngle === 90) {
-      rawPitch = -gamma;
-      rawRoll = beta;
-    } else if (screenAngle === -90 || screenAngle === 270) {
-      rawPitch = gamma;
-      rawRoll = -beta;
-    }
+    // Exact W3C DeviceOrientation -> Three.js YXZ camera quaternion (zero gimbal lock upright)
+    _euler.set(beta, alpha, -gamma, 'YXZ');
+    _qCurrent.setFromEuler(_euler);
+    _qCurrent.multiply(_q1);
+    _q0.setFromAxisAngle(_zee, -orient);
+    _qCurrent.multiply(_q0);
 
     if (!this.hasBaseline) {
       this.hasBaseline = true;
-      this.prevAlpha = alpha;
-      this.unwrappedYawDeg = 0;
-      this.basePitchDeg = rawPitch;
-      this.baseRollDeg = rawRoll;
+      this.baseQuatInv.copy(_qCurrent).invert();
+      this.prevRelYaw = 0;
+      this.unwrappedYaw = 0;
       this.lastEventTs = now;
       this.reading.available = true;
       this.reading.permissionState = 'granted';
+      this.reading.yaw = 0;
+      this.reading.pitch = 0;
+      this.reading.roll = 0;
       this.onUpdate?.(this.getReading());
       return;
     }
 
-    const dAlpha = shortestAngleDiffDeg(alpha, this.prevAlpha);
-    this.prevAlpha = alpha;
-    this.unwrappedYawDeg += dAlpha;
+    _qRelative.multiplyQuaternions(this.baseQuatInv, _qCurrent);
+    _outEuler.setFromQuaternion(_qRelative, 'YXZ');
 
-    const pitchDeg = Math.max(-65, Math.min(65, rawPitch - this.basePitchDeg));
-    const rollDeg = Math.max(-35, Math.min(35, rawRoll - this.baseRollDeg));
+    const dYaw = shortestAngleDiffRad(_outEuler.y, this.prevRelYaw);
+    this.prevRelYaw = _outEuler.y;
+    this.unwrappedYaw += dYaw;
 
     if (!this.hasMotionRotationRate && this.lastEventTs > 0) {
       const dt = Math.max(0.01, (now - this.lastEventTs) / 1000);
-      const instantDegSec = Math.abs(dAlpha) / dt;
+      const instantDegSec = Math.abs((dYaw * 180) / Math.PI) / dt;
       this.reading.angularVelocityDegSec =
         this.reading.angularVelocityDegSec * 0.7 + instantDegSec * 0.3;
     }
     this.lastEventTs = now;
 
-    const degToRad = Math.PI / 180;
     this.reading.available = true;
-    this.reading.yaw = this.unwrappedYawDeg * degToRad;
-    this.reading.pitch = pitchDeg * degToRad;
-    this.reading.roll = rollDeg * degToRad * 0.35;
+    this.reading.yaw = this.unwrappedYaw;
+    this.reading.pitch = Math.max(-1.15, Math.min(1.15, _outEuler.x));
+    this.reading.roll = Math.max(-0.6, Math.min(0.6, _outEuler.z));
 
     this.onUpdate?.(this.getReading());
   };

@@ -18,7 +18,12 @@ import type {
   ScanConfig,
 } from '../types/scanner';
 import { SpatialCubeGrid } from '../vision/spatialCubeGrid';
-import { createCameraIntrinsics, MultiViewAligner, poseToMatrix } from '../vision/multiViewAligner';
+import {
+  createCameraIntrinsics,
+  MultiViewAligner,
+  poseToMatrix,
+  sampleContourMaskBlock,
+} from '../vision/multiViewAligner';
 import {
   exportGaussianSplatBinary,
   exportMeshToOBJ,
@@ -91,6 +96,9 @@ export class SpatialViewport {
   // Live point cloud & surface normals + Neural-MVS scratch buffers
   private aligner = new MultiViewAligner();
   private lastAlignmentResidualCm = 0;
+  private lastContourFitScore = 0;
+  private contourAcceptedCount = 0;
+  private contourRejectedCount = 0;
   private livePointsGeo: THREE.BufferGeometry;
   private livePointsMat: THREE.ShaderMaterial;
   private livePoints: THREE.Points;
@@ -178,6 +186,10 @@ export class SpatialViewport {
     cubeCellCount: number;
     contourCellCount: number;
     keyframeCount: number;
+    contourFitScore: number;
+    contourAcceptedCount: number;
+    contourRejectedCount: number;
+    anchoredEdgeCount: number;
     roomDimensions: RoomDimensions | null;
   }) => void;
 
@@ -188,6 +200,10 @@ export class SpatialViewport {
       cubeCellCount: number;
       contourCellCount: number;
       keyframeCount: number;
+      contourFitScore: number;
+      contourAcceptedCount: number;
+      contourRejectedCount: number;
+      anchoredEdgeCount: number;
       roomDimensions: RoomDimensions | null;
     }) => void
   ) {
@@ -256,15 +272,15 @@ export class SpatialViewport {
       this.transitionActive = false;
     });
 
-    // Initialize SparkJS 3D Gaussian Splatting pipeline (2DGS surfels + radial depth sort)
+    // Initialize SparkJS 3D Gaussian Splatting pipeline with smooth cohesive ellipsoids
     try {
       this.sparkRenderer = new SparkRenderer({
         renderer: this.renderer,
-        enable2DGS: true,
-        blurAmount: 0.25,
-        focalAdjustment: 1.35,
+        enable2DGS: false,
+        blurAmount: 0.22,
+        focalAdjustment: 1.0,
         sortRadial: true,
-        minSortIntervalMs: 36,
+        minSortIntervalMs: 32,
       });
       this.scene.add(this.sparkRenderer);
 
@@ -684,6 +700,9 @@ export class SpatialViewport {
   clearAccumulatedSpace(): void {
     this.aligner.reset();
     this.lastAlignmentResidualCm = 0;
+    this.lastContourFitScore = 0;
+    this.contourAcceptedCount = 0;
+    this.contourRejectedCount = 0;
     this.cubeGrid.clear();
     this.accumCount = 0;
     this.accumGeo.setDrawRange(0, 0);
@@ -799,6 +818,10 @@ export class SpatialViewport {
     cubeCellCount: number;
     contourCellCount: number;
     alignmentResidualCm: number;
+    contourFitScore: number;
+    contourAcceptedCount: number;
+    contourRejectedCount: number;
+    anchoredEdgeCount: number;
     roomDimensions: RoomDimensions | null;
   } {
     const { width: w, height: h, depth, disparity, rgba, pose, contourMask } = frame;
@@ -806,9 +829,10 @@ export class SpatialViewport {
     const intrinsics = createCameraIntrinsics(w, h, 56);
 
     this.cubeGrid.setCubeSize(config.cubeSize);
+    this.contourMat.size = config.edgesOnlyMode ? 0.062 : 0.045;
 
     let affine = this.aligner.getAffineParams();
-    if (!affine.calibrated || this.cubeGrid.getCellCount() < 180) {
+    if (!affine.calibrated || this.cubeGrid.getCellCount() < 120) {
       this.aligner.calibrateInitialScale(disparity, config.depthScale);
       affine = this.aligner.getAffineParams();
     }
@@ -843,6 +867,8 @@ export class SpatialViewport {
     }
 
     const isObjectMode = config.scan360Type === 'object';
+    let liveDrawCount = 0;
+
     for (let gy = 0; gy < gridRows; gy++) {
       const py = gy * step;
       const nyCentered = (py / Math.max(1, h - 1)) * 2 - 1;
@@ -876,19 +902,28 @@ export class SpatialViewport {
         this.liveNormals[vIdx + 1] = nwy;
         this.liveNormals[vIdx + 2] = nwz;
 
+        const edgeType = sampleContourMaskBlock(contourMask, px, py, step, w, h);
         const dNorm = depth[idx];
         const radial2 = nxCentered * nxCentered + nyCentered * nyCentered;
-        const isForeground =
+        const baseFg =
           this.surfelConfScratch[pIdx] > 0 &&
           (!isObjectMode || (dNorm >= config.objectDepthCutoff && radial2 <= 0.85));
+        const isForeground = baseFg && (!config.edgesOnlyMode || edgeType > 0);
         this.liveForeground[pIdx] = isForeground ? 1 : 0;
-        this.liveContours[pIdx] = contourMask[idx] > 0 ? 1 : 0;
+        this.liveContours[pIdx] = edgeType > 0 ? 1 : 0;
+        if (isForeground) liveDrawCount++;
 
         if (this.colorMode === 'rgb') {
           const rIdx = idx * 4;
-          this.liveColors[vIdx] = rgba[rIdx] / 255;
-          this.liveColors[vIdx + 1] = rgba[rIdx + 1] / 255;
-          this.liveColors[vIdx + 2] = rgba[rIdx + 2] / 255;
+          if (config.edgesOnlyMode && edgeType === 0) {
+            this.liveColors[vIdx] = 0.04;
+            this.liveColors[vIdx + 1] = 0.06;
+            this.liveColors[vIdx + 2] = 0.09;
+          } else {
+            this.liveColors[vIdx] = rgba[rIdx] / 255;
+            this.liveColors[vIdx + 1] = rgba[rIdx + 1] / 255;
+            this.liveColors[vIdx + 2] = rgba[rIdx + 2] / 255;
+          }
         } else if (this.colorMode === 'depth') {
           depthToHeatmap(dNorm, _tmpColor);
           this.liveColors[vIdx] = _tmpColor.r;
@@ -918,15 +953,32 @@ export class SpatialViewport {
 
     (this.livePointsGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     (this.livePointsGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
-    this.livePointsGeo.setDrawRange(0, pCount);
-    this.livePoints.visible = this.renderMode === 'points' && this.accumCount === 0;
+    this.livePointsGeo.setDrawRange(0, config.edgesOnlyMode ? 0 : pCount);
+    this.livePoints.visible =
+      this.renderMode === 'points' && this.accumCount === 0 && !config.edgesOnlyMode;
+
+    if (this.cubeGrid.getCellCount() === 0 && config.edgesOnlyMode) {
+      let cIdx = 0;
+      for (let i = 0; i < pCount && cIdx < MAX_CONTOUR_POINTS; i++) {
+        if (this.liveForeground[i] === 0) continue;
+        const i3 = i * 3;
+        const o3 = cIdx * 3;
+        this.contourPositions[o3] = this.livePositions[i3];
+        this.contourPositions[o3 + 1] = this.livePositions[i3 + 1];
+        this.contourPositions[o3 + 2] = this.livePositions[i3 + 2];
+        cIdx++;
+      }
+      (this.contourGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+      this.contourGeo.setDrawRange(0, cIdx);
+      this.contourPoints.visible = cIdx > 0;
+    }
 
     if (this.renderMode === 'mesh' || this.renderMode === 'wireframe') {
       this.rebuildMeshIndices();
     }
 
     if (captureKeyframe) {
-      this.appendKeyframeToSpace(pCount, pose, frame.contourCount, gyroUsed);
+      this.appendKeyframeToSpace(frame, config, pCount, gyroUsed);
     }
 
     if (this.renderMode === 'voxels') {
@@ -936,35 +988,44 @@ export class SpatialViewport {
     }
 
     return {
-      livePoints: this.liveCount,
+      livePoints: config.edgesOnlyMode ? liveDrawCount : this.liveCount,
       accumulatedPoints: this.accumCount,
       voxelCount: this.voxelCount,
       keyframeCount: this.keyframeCount,
       cubeCellCount: this.cubeGrid.getCellCount(),
       contourCellCount: this.contourCount,
       alignmentResidualCm: this.lastAlignmentResidualCm,
+      contourFitScore: this.lastContourFitScore,
+      contourAcceptedCount: this.contourAcceptedCount,
+      contourRejectedCount: this.contourRejectedCount,
+      anchoredEdgeCount: this.aligner.getAnchoredEdgeCount(),
       roomDimensions: this.roomDimensions,
     };
   }
 
   /**
-   * Temporal-exact Neural-MVS Keyframe Fusion:
+   * Temporal-exact Neural-MVS Keyframe Fusion with Contour-Fit Gating:
    * Pairs a Depth Anything V2 disparity map with its exact FrameSnapshot RGBA & Pose,
-   * fits affine scale-shift against the existing cube map, refines 6-DoF pose via
-   * MUSt3R-style Point-to-Plane ICP, carves empty space, and fuses dense surfels.
+   * aligns structural 3D contours against Contour Memory, rejects ghosted/drifted frames
+   * whose contours fail to fit, refines 6-DoF pose via ICP, and fuses dense or edge-only surfels.
    */
   fuseSyncedNeuralKeyframe(
     snapshot: FrameSnapshot,
     disparity: Float32Array,
     config: ScanConfig
   ): {
+    accepted: boolean;
+    fitScore: number;
     alignedPose: CameraPose;
     residualCm: number;
     icpInliers: number;
     keyframeCount: number;
     cubeCellCount: number;
+    anchoredEdgeCount: number;
+    contourAcceptedCount: number;
+    contourRejectedCount: number;
   } {
-    const { width: w, height: h, rgba, pose, contourCount, gyroUsed } = snapshot;
+    const { width: w, height: h, rgba, pose, contourCount, gyroUsed, contourMask } = snapshot;
     const step = Math.max(1, Math.round(config.densityStep));
     const intrinsics = createCameraIntrinsics(w, h, 56);
     this.cubeGrid.setCubeSize(config.cubeSize);
@@ -994,34 +1055,97 @@ export class SpatialViewport {
       this.metricZScratch
     );
 
-    // 3. MUSt3R Point-to-Plane ICP 6-DoF refinement
-    const alignRes = this.aligner.refinePoseAgainstGrid(
+    const kfId = this.keyframeCount + 1;
+    const lockTranslation = config.scan360Type === 'room';
+
+    // 3. Structural Contour-to-Contour Edge Alignment (pre-alignment pass)
+    const contourPreFit = this.aligner.evaluateAndRefineContourFit(
       pose,
+      contourMask,
       this.camPositionsScratch,
-      this.camNormalsScratch,
       this.surfelConfScratch,
-      rgba,
       ptRes.gridCols,
       ptRes.gridRows,
       step,
       w,
-      this.cubeGrid,
-      config.scan360Type === 'room'
+      h,
+      kfId,
+      config.minContourFit,
+      config.requireContourFit,
+      lockTranslation,
+      false
     );
 
-    const alignedPose = alignRes.pose;
-    this.lastAlignmentResidualCm = alignRes.residualCm;
+    // 4. Dense Point-to-Plane ICP 6-DoF refinement when surfaces exist and not edgesOnlyMode
+    let alignedPose = contourPreFit.alignedPose;
+    let residualCm = 0;
+    let icpInliers = 0;
+
+    if (!config.edgesOnlyMode && this.cubeGrid.getCellCount() >= 180) {
+      const alignRes = this.aligner.refinePoseAgainstGrid(
+        contourPreFit.alignedPose,
+        this.camPositionsScratch,
+        this.camNormalsScratch,
+        this.surfelConfScratch,
+        rgba,
+        ptRes.gridCols,
+        ptRes.gridRows,
+        step,
+        w,
+        this.cubeGrid,
+        lockTranslation
+      );
+      alignedPose = alignRes.pose;
+      residualCm = alignRes.residualCm;
+      icpInliers = alignRes.icpInliers;
+    }
+
+    // 5. Final Contour-Fit Gate verification & commitment into 3D Contour Memory
+    const finalFit = this.aligner.evaluateAndRefineContourFit(
+      alignedPose,
+      contourMask,
+      this.camPositionsScratch,
+      this.surfelConfScratch,
+      ptRes.gridCols,
+      ptRes.gridRows,
+      step,
+      w,
+      h,
+      kfId,
+      config.minContourFit,
+      config.requireContourFit,
+      lockTranslation,
+      true
+    );
+
+    alignedPose = finalFit.alignedPose;
+    this.lastContourFitScore = finalFit.fitScore;
+    this.lastAlignmentResidualCm = residualCm;
+
+    if (config.requireContourFit && !finalFit.accepted) {
+      this.contourRejectedCount++;
+      this.emitSpaceUpdated();
+      return {
+        accepted: false,
+        fitScore: finalFit.fitScore,
+        alignedPose,
+        residualCm,
+        icpInliers,
+        keyframeCount: this.keyframeCount,
+        cubeCellCount: this.cubeGrid.getCellCount(),
+        anchoredEdgeCount: finalFit.anchoredCount,
+        contourAcceptedCount: this.contourAcceptedCount,
+        contourRejectedCount: this.contourRejectedCount,
+      };
+    }
+
+    this.contourAcceptedCount++;
     poseToMatrix(alignedPose, _mat4);
     const m = _mat4.elements;
-
-    const kfId = this.keyframeCount + 1;
     const isObjectMode = config.scan360Type === 'object';
-
-    // Precompute median disparity cutoff if in object mode
     const gridCols = ptRes.gridCols;
     const gridRows = ptRes.gridRows;
 
-    let rayIdx = 0;
     for (let gy = 0; gy < gridRows; gy++) {
       const py = gy * step;
       const nyCentered = (py / Math.max(1, h - 1)) * 2 - 1;
@@ -1033,6 +1157,10 @@ export class SpatialViewport {
         const pIdx = gy * gridCols + gx;
         const conf = this.surfelConfScratch[pIdx];
         if (conf <= 0) continue;
+
+        const edgeType = sampleContourMaskBlock(contourMask, px, py, step, w, h);
+        const isContour = edgeType > 0;
+        if (config.edgesOnlyMode && !isContour) continue;
 
         const radial2 = nxCentered * nxCentered + nyCentered * nyCentered;
         const Z = this.metricZScratch[idx];
@@ -1059,19 +1187,6 @@ export class SpatialViewport {
         const cg = rgba[rIdx + 1] / 255;
         const cb = rgba[rIdx + 2] / 255;
 
-        // Carve transient floating ghost haze along sparse subset of confident rays
-        if (rayIdx++ % 10 === 0 && conf > 0.25) {
-          this.cubeGrid.carveFreeSpaceRay(
-            alignedPose.x,
-            alignedPose.y,
-            alignedPose.z,
-            wx,
-            wy,
-            wz,
-            kfId
-          );
-        }
-
         this.cubeGrid.fusePoint(
           wx,
           wy,
@@ -1079,12 +1194,12 @@ export class SpatialViewport {
           cr,
           cg,
           cb,
-          false,
+          isContour,
           kfId,
           nwx,
           nwy,
           nwz,
-          conf * 2.2,
+          conf * (edgeType === 2 ? 3.2 : 2.2),
           this.surfelRadiusScratch[pIdx]
         );
       }
@@ -1092,7 +1207,9 @@ export class SpatialViewport {
 
     if (kfId % 3 === 0) {
       this.cubeGrid.pruneStrayNoise();
-      this.cubeGrid.refineSurfelsAndNormals();
+      if (!config.edgesOnlyMode) {
+        this.cubeGrid.refineSurfelsAndNormals();
+      }
     }
 
     this.savedCameraPath.push({
@@ -1129,40 +1246,93 @@ export class SpatialViewport {
     this.syncFromCubeGrid();
 
     return {
+      accepted: true,
+      fitScore: finalFit.fitScore,
       alignedPose,
-      residualCm: alignRes.residualCm,
-      icpInliers: alignRes.icpInliers,
+      residualCm,
+      icpInliers,
       keyframeCount: this.keyframeCount,
       cubeCellCount: this.cubeGrid.getCellCount(),
+      anchoredEdgeCount: finalFit.anchoredCount,
+      contourAcceptedCount: this.contourAcceptedCount,
+      contourRejectedCount: this.contourRejectedCount,
     };
   }
 
   private appendKeyframeToSpace(
+    frame: DepthFrame,
+    config: ScanConfig,
     liveCount: number,
-    pose: CameraPose,
-    frameContours: number,
     gyroUsed: boolean
   ): void {
+    const step = Math.max(1, Math.round(config.densityStep));
     const kfId = this.keyframeCount + 1;
-    const stride = liveCount > 9000 ? 2 : 1;
+
+    const fitRes = this.aligner.evaluateAndRefineContourFit(
+      frame.pose,
+      frame.contourMask,
+      this.camPositionsScratch,
+      this.surfelConfScratch,
+      this.lastGridCols,
+      this.lastGridRows,
+      step,
+      frame.width,
+      frame.height,
+      kfId,
+      config.minContourFit,
+      config.requireContourFit,
+      config.scan360Type === 'room',
+      true
+    );
+
+    this.lastContourFitScore = fitRes.fitScore;
+    if (config.requireContourFit && !fitRes.accepted) {
+      this.contourRejectedCount++;
+      this.emitSpaceUpdated();
+      return;
+    }
+
+    this.contourAcceptedCount++;
+    const pose = fitRes.alignedPose;
+    poseToMatrix(pose, _mat4);
+    const m = _mat4.elements;
+    const stride = liveCount > 9000 && !config.edgesOnlyMode ? 2 : 1;
 
     for (let i = 0; i < liveCount; i += stride) {
       if (this.liveForeground[i] === 0) continue;
+      const isContour = this.liveContours[i] === 1;
+      if (config.edgesOnlyMode && !isContour) continue;
       const conf = this.surfelConfScratch[i];
       if (conf <= 0) continue;
+
       const src = i * 3;
+      const cxp = this.camPositionsScratch[src];
+      const cyp = this.camPositionsScratch[src + 1];
+      const czp = this.camPositionsScratch[src + 2];
+
+      const wx = m[0] * cxp + m[4] * cyp + m[8] * czp + m[12];
+      const wy = m[1] * cxp + m[5] * cyp + m[9] * czp + m[13];
+      const wz = m[2] * cxp + m[6] * cyp + m[10] * czp + m[14];
+
+      const ncx = this.camNormalsScratch[src];
+      const ncy = this.camNormalsScratch[src + 1];
+      const ncz = this.camNormalsScratch[src + 2];
+      const nwx = m[0] * ncx + m[4] * ncy + m[8] * ncz;
+      const nwy = m[1] * ncx + m[5] * ncy + m[9] * ncz;
+      const nwz = m[2] * ncx + m[6] * ncy + m[10] * ncz;
+
       this.cubeGrid.fusePoint(
-        this.livePositions[src],
-        this.livePositions[src + 1],
-        this.livePositions[src + 2],
+        wx,
+        wy,
+        wz,
         this.liveColors[src],
         this.liveColors[src + 1],
         this.liveColors[src + 2],
-        this.liveContours[i] === 1,
+        isContour,
         kfId,
-        this.liveNormals[src],
-        this.liveNormals[src + 1],
-        this.liveNormals[src + 2],
+        nwx,
+        nwy,
+        nwz,
         conf * 1.8,
         this.surfelRadiusScratch[i]
       );
@@ -1173,7 +1343,7 @@ export class SpatialViewport {
       timestamp: Date.now(),
       pose: { ...pose },
       gyroUsed,
-      contourCount: frameContours,
+      contourCount: frame.contourCount,
       fusedCells: this.cubeGrid.getCellCount(),
     });
     if (this.savedCameraPath.length > MAX_PATH_POINTS) {
@@ -1229,6 +1399,19 @@ export class SpatialViewport {
     }
   }
 
+  private emitSpaceUpdated(): void {
+    this.onSpaceUpdatedCb?.({
+      cubeCellCount: this.cubeGrid.getCellCount(),
+      contourCellCount: this.contourCount,
+      keyframeCount: this.keyframeCount,
+      contourFitScore: this.lastContourFitScore,
+      contourAcceptedCount: this.contourAcceptedCount,
+      contourRejectedCount: this.contourRejectedCount,
+      anchoredEdgeCount: this.aligner.getAnchoredEdgeCount(),
+      roomDimensions: this.roomDimensions,
+    });
+  }
+
   private syncFromCubeGrid(): void {
     const { pointCount, contourCount, dimensions } = this.cubeGrid.writeBuffers(
       this.accumPositions,
@@ -1266,12 +1449,7 @@ export class SpatialViewport {
       this.rebuildSplats();
     }
 
-    this.onSpaceUpdatedCb?.({
-      cubeCellCount: this.cubeGrid.getCellCount(),
-      contourCellCount: this.contourCount,
-      keyframeCount: this.keyframeCount,
-      roomDimensions: this.roomDimensions,
-    });
+    this.emitSpaceUpdated();
   }
 
   private rebuildSplats(): void {
@@ -1290,8 +1468,8 @@ export class SpatialViewport {
 
         _splatNormal.set(cell.nx, cell.ny, cell.nz).normalize();
         _splatQuat.setFromUnitVectors(_zAxis, _splatNormal);
-        const sRadius = Math.max(0.014, Math.min(0.068, cell.radius));
-        const opacity = Math.min(0.98, 0.8 + cell.viewCount * 0.06 + cell.weight * 0.02);
+        const sRadius = Math.max(0.012, Math.min(0.055, cell.radius));
+        const opacity = Math.min(0.98, 0.82 + cell.viewCount * 0.05 + cell.weight * 0.02);
 
         setPackedSplat(
           packedArr,
@@ -1301,7 +1479,7 @@ export class SpatialViewport {
           cell.z,
           sRadius,
           sRadius,
-          0.002,
+          sRadius * 0.42,
           _splatQuat.x,
           _splatQuat.y,
           _splatQuat.z,
@@ -1321,7 +1499,7 @@ export class SpatialViewport {
           .set(this.liveNormals[i3], this.liveNormals[i3 + 1], this.liveNormals[i3 + 2])
           .normalize();
         _splatQuat.setFromUnitVectors(_zAxis, _splatNormal);
-        const sRadius = Math.max(0.014, Math.min(0.068, this.surfelRadiusScratch[i] || 0.028));
+        const sRadius = Math.max(0.012, Math.min(0.055, this.surfelRadiusScratch[i] || 0.026));
 
         setPackedSplat(
           packedArr,
@@ -1331,7 +1509,7 @@ export class SpatialViewport {
           this.livePositions[i3 + 2],
           sRadius,
           sRadius,
-          0.002,
+          sRadius * 0.42,
           _splatQuat.x,
           _splatQuat.y,
           _splatQuat.z,
@@ -1675,7 +1853,13 @@ export class SpatialViewport {
     if (this.updateEraserCursor(event.clientX, event.clientY)) {
       const p = this.eraserCursorMesh.position;
       const removed = this.cubeGrid.eraseWithinSphere(p.x, p.y, p.z, this.eraserRadius);
-      if (removed > 0) this.syncFromCubeGrid();
+      const removedAnchors = this.aligner.eraseContoursWithinSphere(
+        p.x,
+        p.y,
+        p.z,
+        this.eraserRadius
+      );
+      if (removed > 0 || removedAnchors > 0) this.syncFromCubeGrid();
     }
   };
 
@@ -1684,7 +1868,13 @@ export class SpatialViewport {
     if (this.updateEraserCursor(event.clientX, event.clientY) && this.eraserDragging) {
       const p = this.eraserCursorMesh.position;
       const removed = this.cubeGrid.eraseWithinSphere(p.x, p.y, p.z, this.eraserRadius);
-      if (removed > 0) this.syncFromCubeGrid();
+      const removedAnchors = this.aligner.eraseContoursWithinSphere(
+        p.x,
+        p.y,
+        p.z,
+        this.eraserRadius
+      );
+      if (removed > 0 || removedAnchors > 0) this.syncFromCubeGrid();
     }
   };
 

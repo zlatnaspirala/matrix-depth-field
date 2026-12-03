@@ -20,7 +20,7 @@
 
 - **Depth Anything V2** — High-detail monocular relative disparity inference running locally inside a background Web Worker (`WebGPU fp16` with automatic quantized `WASM q8` fallback).
 - **MUSt3R** — Shared global coordinate frame philosophy and real-time 6-DoF **Point-to-Plane ICP** pose registration against the persistent 3D map.
-- **COLMAP & OpenMVS** — Exact pinhole camera kinematics, outlier-trimmed Lucas-Kanade visual odometry, flying-pixel depth-silhouette filtering, grazing-angle rejection, and **TSDF free-space ray carving**.
+- **COLMAP** — Exact pinhole camera kinematics, outlier-trimmed Lucas-Kanade visual odometry, flying-pixel depth-silhouette filtering, and grazing-angle rejection.
 - **AliceVision / Meshroom** — Multi-view photometric and geometric consensus scoring, bilateral surfel normal refinement, and dense triangle mesh extraction.
 - **Spark 2DGS** — Hardware-accelerated **2D/3D Gaussian Splatting** surfels aligned along surface normals with radial depth sorting and standard binary `.splat` export.
 
@@ -44,15 +44,15 @@ Single-frame monocular depth models output **affine-invariant relative disparity
               [3. Temporal Sync & Affine Scale-Shift Alignment]
                      │  Solves 1/Z = a·D + b via Huber IRLS against existing 3D map
                      ▼
-              [4. OpenMVS / AliceVision Geometric Filtering]
+              [4. COLMAP / AliceVision Geometric Filtering]
                      │  Computes metric Z, analytical normals, perspective surfel radius,
                      │  & drops silhouette flying pixels (|ΔZ|/Z) + grazing angles
                      ▼
               [5. MUSt3R-Inspired 6-DoF Point-to-Plane ICP]
                      │  Aligns camera pose [R|t] to SpatialCubeGrid (O(1) 3×3×3 lookup)
                      ▼
-              [6. TSDF Free-Space Carving & Surfel Fusion]
-                     │  Carves transient haze along empty rays + bilateral normal smoothing
+              [6. Volumetric Surfel Fusion & Bilateral Normal Smoothing]
+                     │  Averages multi-view surfels & smooths flat surface normals
                      ▼
               [7. Spark 2DGS Renderer & Multi-Format Export]
                         (.SPLAT / .PLY / .OBJ / .JSON)
@@ -68,8 +68,8 @@ Single-frame monocular depth models output **affine-invariant relative disparity
    Monocular depth gradients blur across foreground-to-background boundaries, creating floating "curtain" artifacts. `computeMetricPointmap` checks local relative depth jumps ($|\nabla Z|/Z$) and ray viewing incidence ($\cos\theta$) before fusing any surfel.
 4. **Point-to-Plane ICP Registration**
    Using a 3×3×3 spatial hash (`SpatialCubeGrid.findNearestCell`), up to 340 surface correspondences per keyframe solve a damped 6×6 Gauss-Newton system minimizing point-to-plane error $((R P_c + t - Q_w) \cdot N_q)^2$, eliminating double-wall drift and feeding corrected poses back to visual odometry.
-5. **TSDF Free-Space Ray Carving & Bilateral Normal Smoothing**
-   Confident viewing rays march through empty space in front of newly observed walls to erode weak single-view ghost points. Periodic bilateral normal refinement flattens walls and floors smoothly while preserving sharp 90° room corners.
+5. **Bilateral Surfel Normal Smoothing**
+   Periodic bilateral normal refinement across neighboring surfels flattens walls and floors smoothly while preserving sharp 90° room corners.
 6. **Perspective 2D Gaussian Surfels**
    Each surfel's splat radius scales cleanly with viewing distance ($r \propto Z / f_x$) and aligns to its smoothed surface normal inside World Labs **Spark (`enable2DGS: true`)**.
 
@@ -116,9 +116,9 @@ Single-frame monocular depth models output **affine-invariant relative disparity
 │   ├── workers/
 │   │   └── neuralDepth.worker.ts  # Depth Anything V2 (WebGPU fp16 / WASM q8) worker
 │   ├── vision/
-│   │   ├── multiViewAligner.ts    # Affine scale-shift alignment, ICP & OpenMVS filtering
+│   │   ├── multiViewAligner.ts    # Affine scale-shift alignment, ICP & geometric filtering
 │   │   ├── spatialVisionEngine.ts # Optical flow, pinhole kinematics & snapshot ring buffer
-│   │   ├── spatialCubeGrid.ts     # Persistent surfel/TSDF voxel map & ray carving
+│   │   ├── spatialCubeGrid.ts     # Persistent surfel volumetric map & normal smoothing
 │   │   ├── spatialExporters.ts    # Binary .SPLAT, .PLY & .OBJ exporters
 │   │   ├── mobileGyroTracker.ts   # Mobile DeviceOrientation gyroscope tracker
 │   │   └── calibrationFeed.ts     # Synthetic studio Demo Scene feed
@@ -173,8 +173,8 @@ npm run build
 | :--- | :--- | :--- | :--- |
 | **Depth Anything V2** | Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao, Xiaogang Xu, Jiashi Feng, Hengshuang Zhao (HKU / TikTok) | Monocular relative disparity foundation model (`onnx-community/depth-anything-v2-small`) powering per-frame dense geometry prediction | [GitHub](https://github.com/DepthAnything/Depth-Anything-V2) |
 | **MUSt3R** | NAVER LABS Europe | Multi-view global coordinate unification principles, Point-to-Plane ICP 6-DoF alignment, and keyframe memory design | [GitHub](https://github.com/naver/must3r) |
-| **COLMAP & OpenMVS App** | Johannes L. Schönberger (COLMAP), cDc / OpenMVS contributors, yeicor | Incremental SfM pinhole kinematics, outlier filtering, multi-view depth-edge & grazing-angle culling, and TSDF free-space carving | [GitHub](https://github.com/yeicor/colmap-openmvs-app) |
-| **AliceVision / Meshroom** | AliceVision Association | Multi-view geometric consistency scoring, bilateral normal refinement, and surface meshing philosophy | [Website](https://alicevision.org/) |
+| **COLMAP** | Johannes L. Schönberger (ETH Zurich) | Incremental SfM pinhole kinematics, outlier filtering, multi-view depth-edge & grazing-angle culling (BSD-3-Clause) | [GitHub](https://github.com/colmap/colmap) |
+| **AliceVision / Meshroom** | AliceVision Association | Multi-view geometric consistency scoring, bilateral normal refinement, and surface meshing philosophy (MPL-2.0) | [Website](https://alicevision.org/) |
 | **Spark (`@sparkjsdev/spark`)** | World Labs | Real-time WebGL2 **2D/3D Gaussian Splatting** renderer (`SparkRenderer`, `PackedSplats`, `SplatMesh`) with radial depth sorting | [GitHub](https://github.com/sparkjsdev/spark) |
 | **Transformers.js (`@huggingface/transformers`)** | Hugging Face | Client-side ONNX Runtime Web execution supporting WebGPU (`fp16`) and WebAssembly (`q8`) directly inside browser Web Workers | [GitHub](https://github.com/huggingface/transformers.js) |
 | **Three.js** | Three.js Authors | WebGL2 spatial viewport, OrbitControls, studio lighting/PMREM environment, instanced cubes, and raycasting | [Website](https://threejs.org/) |
@@ -184,4 +184,4 @@ npm run build
 
 ## License
 
-Built for educational, research, and creative spatial scanning workflows. Refer to each credited upstream project's repository for its respective open-source license terms (Apache-2.0 / MIT / BSD / GPL-3.0 upstream references).
+Built with clean TypeScript implementations inspired by permissive open-source computer vision architectures (`Apache-2.0`, `MIT`, `BSD-3-Clause`, `MPL-2.0`). All bundled npm packages are permissively licensed (`MIT` / `Apache-2.0` / `BSD-2-Clause` / `ISC`). Refer to each upstream project's repository for its respective license terms.

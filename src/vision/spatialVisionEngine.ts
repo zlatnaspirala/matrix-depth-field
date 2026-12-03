@@ -25,12 +25,14 @@ export class SpatialVisionEngine {
 
   private prevLuma: Float32Array;
   private currLuma: Float32Array;
+  private smoothLuma: Float32Array;
   private halfPrevLuma: Float32Array;
   private halfCurrLuma: Float32Array;
   private currRgba: Uint8ClampedArray;
 
   private gradX: Float32Array;
   private gradY: Float32Array;
+  private gradMag: Float32Array;
   private sharpnessMap: Float32Array;
   private smoothSharpness: Float32Array;
   private parallaxDepth: Float32Array;
@@ -59,6 +61,7 @@ export class SpatialVisionEngine {
 
   private hasPrevFrame = false;
   private pose: CameraPose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
+  private poseBias: CameraPose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
   private lastKeyframePose: CameraPose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
 
   private offscreenCanvas: HTMLCanvasElement;
@@ -74,12 +77,14 @@ export class SpatialVisionEngine {
 
     this.prevLuma = new Float32Array(len);
     this.currLuma = new Float32Array(len);
+    this.smoothLuma = new Float32Array(len);
     this.halfPrevLuma = new Float32Array(halfLen);
     this.halfCurrLuma = new Float32Array(halfLen);
     this.currRgba = new Uint8ClampedArray(len * 4);
 
     this.gradX = new Float32Array(len);
     this.gradY = new Float32Array(len);
+    this.gradMag = new Float32Array(len);
     this.sharpnessMap = new Float32Array(len);
     this.smoothSharpness = new Float32Array(len);
     this.parallaxDepth = new Float32Array(len);
@@ -112,19 +117,35 @@ export class SpatialVisionEngine {
     this.hasNeuralDepth = false;
     this.snapshotRing = [];
     this.pose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
+    this.poseBias = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
     this.lastKeyframePose = { ...this.pose };
     this.parallaxDepth.fill(0.45);
     this.smoothedDepth.fill(0.45);
   }
 
-  applyAlignedPoseCorrection(corrected: CameraPose): void {
-    // Gently fold ICP pose correction back into visual odometry state so drift never accumulates
-    this.pose.x = this.pose.x * 0.45 + corrected.x * 0.55;
-    this.pose.y = this.pose.y * 0.45 + corrected.y * 0.55;
-    this.pose.z = this.pose.z * 0.45 + corrected.z * 0.55;
-    this.pose.yaw = this.pose.yaw * 0.45 + corrected.yaw * 0.55;
-    this.pose.pitch = this.pose.pitch * 0.45 + corrected.pitch * 0.55;
-    this.pose.roll = this.pose.roll * 0.45 + corrected.roll * 0.55;
+  /**
+   * Applies ONLY the ICP residual delta (corrected - snapshotPose) to the current live pose,
+   * preventing async worker latency from pulling live orientation backwards in time.
+   */
+  applyAlignedPoseCorrection(snapshotPose: CameraPose, corrected: CameraPose): void {
+    const dx = Math.max(-0.15, Math.min(0.15, corrected.x - snapshotPose.x));
+    const dy = Math.max(-0.15, Math.min(0.15, corrected.y - snapshotPose.y));
+    const dz = Math.max(-0.15, Math.min(0.15, corrected.z - snapshotPose.z));
+    const dYaw = Math.max(-0.12, Math.min(0.12, corrected.yaw - snapshotPose.yaw));
+    const dPitch = Math.max(-0.12, Math.min(0.12, corrected.pitch - snapshotPose.pitch));
+    const dRoll = Math.max(-0.08, Math.min(0.08, corrected.roll - snapshotPose.roll));
+
+    this.pose.x += dx * 0.45;
+    this.pose.y += dy * 0.45;
+    this.pose.z += dz * 0.45;
+    this.pose.yaw += dYaw * 0.45;
+    this.pose.pitch = Math.max(-1.1, Math.min(1.1, this.pose.pitch + dPitch * 0.45));
+    this.pose.roll = Math.max(-0.55, Math.min(0.55, this.pose.roll + dRoll * 0.45));
+
+    // Also persist small rotational bias so mobile gyro doesn't overwrite ICP correction
+    this.poseBias.yaw = Math.max(-0.25, Math.min(0.25, this.poseBias.yaw + dYaw * 0.35));
+    this.poseBias.pitch = Math.max(-0.25, Math.min(0.25, this.poseBias.pitch + dPitch * 0.35));
+    this.poseBias.roll = Math.max(-0.15, Math.min(0.15, this.poseBias.roll + dRoll * 0.35));
   }
 
   markKeyframeCaptured(poseOverride?: CameraPose): void {
@@ -276,16 +297,36 @@ export class SpatialVisionEngine {
       }
     }
 
-    // 2. Spatial gradients and local structural edge energy
+    // 2. 3x3 Gaussian-denoised luminance -> crisp gradients free of dim-wall sensor grain
     for (let y = 1; y < h - 1; y++) {
       const row = y * w;
       for (let x = 1; x < w - 1; x++) {
         const idx = row + x;
-        const gx = 0.5 * (this.currLuma[idx + 1] - this.currLuma[idx - 1]);
-        const gy = 0.5 * (this.currLuma[idx + w] - this.currLuma[idx - w]);
+        this.smoothLuma[idx] =
+          (this.currLuma[idx] * 4 +
+            this.currLuma[idx - 1] * 2 +
+            this.currLuma[idx + 1] * 2 +
+            this.currLuma[idx - w] * 2 +
+            this.currLuma[idx + w] * 2 +
+            this.currLuma[idx - w - 1] +
+            this.currLuma[idx - w + 1] +
+            this.currLuma[idx + w - 1] +
+            this.currLuma[idx + w + 1]) /
+          16;
+      }
+    }
+
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const idx = row + x;
+        const gx = 0.5 * (this.smoothLuma[idx + 1] - this.smoothLuma[idx - 1]);
+        const gy = 0.5 * (this.smoothLuma[idx + w] - this.smoothLuma[idx - w]);
+        const mag = Math.hypot(gx, gy);
         this.gradX[idx] = gx;
         this.gradY[idx] = gy;
-        this.sharpnessMap[idx] = Math.min(1, Math.hypot(gx, gy) * 2.2);
+        this.gradMag[idx] = mag;
+        this.sharpnessMap[idx] = Math.min(1, mag * 2.4);
       }
     }
 
@@ -312,7 +353,7 @@ export class SpatialVisionEngine {
 
           let bestX = startX + (cellW >> 1);
           let bestY = startY + (cellH >> 1);
-          let bestScore = 0.002;
+          let bestScore = 0.00065;
 
           for (let py = startY; py < startY + cellH; py += 2) {
             for (let px = startX; px < startX + cellW; px += 2) {
@@ -328,7 +369,7 @@ export class SpatialVisionEngine {
             }
           }
 
-          if (bestScore <= 0.0022) continue;
+          if (bestScore <= 0.00072) continue;
 
           const hx = bestX >> 1;
           const hy = bestY >> 1;
@@ -437,9 +478,9 @@ export class SpatialVisionEngine {
 
         const useGyroPose = Boolean(gyro?.available && config.isScanningSpace);
         if (useGyroPose && gyro) {
-          this.pose.yaw = gyro.yaw;
-          this.pose.pitch = gyro.pitch;
-          this.pose.roll = gyro.roll;
+          this.pose.yaw = gyro.yaw + this.poseBias.yaw;
+          this.pose.pitch = Math.max(-1.15, Math.min(1.15, gyro.pitch + this.poseBias.pitch));
+          this.pose.roll = Math.max(-0.6, Math.min(0.6, gyro.roll + this.poseBias.roll));
           if (config.scan360Type === 'room') {
             this.pose.x = 0;
             this.pose.y = 0;
@@ -450,8 +491,8 @@ export class SpatialVisionEngine {
             this.pose.x = Math.sin(theta) * r;
             this.pose.z = -r + Math.cos(theta) * r;
             this.pose.y = -Math.sin(this.pose.pitch) * r * 0.35;
-          } else if (Math.abs(divergence) > 0.0036 && motionMag < 3.5) {
-            const stepForward = Math.max(-0.08, Math.min(0.08, divergence * 1.45));
+          } else if (Math.abs(divergence) > 0.008 && motionMag < 2.2) {
+            const stepForward = Math.max(-0.04, Math.min(0.04, divergence * 0.85));
             const cosY = Math.cos(this.pose.yaw);
             const sinY = Math.sin(this.pose.yaw);
             this.pose.x -= sinY * stepForward;
@@ -459,18 +500,18 @@ export class SpatialVisionEngine {
           }
         } else if (
           config.isScanningSpace &&
-          flowSamples.length >= 12 &&
-          avgConfidence > 0.22
+          flowSamples.length >= 7 &&
+          avgConfidence > 0.16
         ) {
           // Exact pinhole rotation kinematics matched to intrinsics.fx / fy
-          const effDx = Math.abs(medianDx) > 0.36 ? medianDx - Math.sign(medianDx) * 0.36 : 0;
-          const effDy = Math.abs(medianDy) > 0.36 ? medianDy - Math.sign(medianDy) * 0.36 : 0;
+          const effDx = Math.abs(medianDx) > 0.45 ? medianDx - Math.sign(medianDx) * 0.45 : 0;
+          const effDy = Math.abs(medianDy) > 0.45 ? medianDy - Math.sign(medianDy) * 0.45 : 0;
 
           const yawDelta = Math.atan2(effDx, this.intrinsics.fx);
           const pitchDelta = Math.atan2(effDy, this.intrinsics.fy);
 
           this.pose.yaw += yawDelta;
-          this.pose.pitch = Math.max(-0.78, Math.min(0.78, this.pose.pitch + pitchDelta));
+          this.pose.pitch = Math.max(-0.85, Math.min(0.85, this.pose.pitch + pitchDelta));
 
           if (config.scan360Type === 'room') {
             this.pose.x = 0;
@@ -482,8 +523,8 @@ export class SpatialVisionEngine {
             this.pose.x = Math.sin(theta) * r;
             this.pose.z = -r + Math.cos(theta) * r;
             this.pose.y = -Math.sin(this.pose.pitch) * r * 0.35;
-          } else if (Math.abs(divergence) > 0.0038 && motionMag < 2.8) {
-            const stepForward = Math.max(-0.065, Math.min(0.065, divergence * 1.4));
+          } else if (Math.abs(divergence) > 0.008 && motionMag < 2.0) {
+            const stepForward = Math.max(-0.035, Math.min(0.035, divergence * 0.8));
             const cosY = Math.cos(this.pose.yaw);
             const sinY = Math.sin(this.pose.yaw);
             this.pose.x -= sinY * stepForward;
@@ -543,7 +584,7 @@ export class SpatialVisionEngine {
       const dYaw = this.pose.yaw - this.neuralPoseAtCapture.yaw;
       const dPitch = this.pose.pitch - this.neuralPoseAtCapture.pitch;
       // Rotate pixel grid from current frame back into capture frame coordinates
-      const shiftX = -Math.tan(dYaw) * this.intrinsics.fx;
+      const shiftX = Math.tan(dYaw) * this.intrinsics.fx;
       const shiftY = Math.tan(dPitch) * this.intrinsics.fy;
       const span = Math.max(1e-3, this.neuralDisparityMax - this.neuralDisparityMin);
 
@@ -591,40 +632,59 @@ export class SpatialVisionEngine {
       }
     }
 
-    // 5. Structural Contour & Edge Detection
+    // 5. Non-Maximum-Suppressed Architectural Contour & Edge Detection (walls, corners, ceiling/floor seams, lights)
     this.contourMask.fill(0);
     let contourCount = 0;
-    for (let y = 2; y < h - 2; y++) {
+    for (let y = 3; y < h - 3; y++) {
       const row = y * w;
-      for (let x = 2; x < w - 2; x++) {
+      for (let x = 3; x < w - 3; x++) {
         const idx = row + x;
         const gx = Math.abs(this.gradX[idx]);
         const gy = Math.abs(this.gradY[idx]);
-        const gradMag = gx + gy;
+        const mag = this.gradMag[idx];
 
         const ddx = Math.abs(this.smoothedDepth[idx + 1] - this.smoothedDepth[idx - 1]);
         const ddy = Math.abs(this.smoothedDepth[idx + w] - this.smoothedDepth[idx - w]);
         const depthCrease = ddx + ddy;
 
-        const isAxisEdge = (gx > 0.12 && gx > gy * 1.55) || (gy > 0.12 && gy > gx * 1.55);
-        const isCorner = gx > 0.11 && gy > 0.11;
-        if (isCorner && gradMag > 0.24) {
+        const isVerticalPeak =
+          gx > 0.048 &&
+          gx > gy * 1.35 &&
+          mag >= this.gradMag[idx - 1] &&
+          mag >= this.gradMag[idx + 1];
+        const isHorizontalPeak =
+          gy > 0.048 &&
+          gy > gx * 1.35 &&
+          mag >= this.gradMag[idx - w] &&
+          mag >= this.gradMag[idx + w];
+
+        const isCorner =
+          gx > 0.052 &&
+          gy > 0.052 &&
+          mag > 0.115 &&
+          mag >= this.gradMag[idx - 1] &&
+          mag >= this.gradMag[idx + 1] &&
+          mag >= this.gradMag[idx - w] &&
+          mag >= this.gradMag[idx + w];
+
+        if (isCorner) {
           this.contourMask[idx] = 2;
           contourCount++;
-        } else if (isAxisEdge || depthCrease > 0.055) {
+        } else if (isVerticalPeak || isHorizontalPeak || depthCrease > 0.045) {
           this.contourMask[idx] = 1;
           contourCount++;
         }
       }
     }
 
-    // Save exact frame snapshot in temporal ring buffer for async AI pairing
+    // Save exact frame snapshot in temporal ring buffer for async AI & contour pairing
     const snapshot: FrameSnapshot = {
       frameId,
       width: w,
       height: h,
       rgba: new Uint8ClampedArray(rgba),
       luma: new Float32Array(this.currLuma),
+      contourMask: new Uint8Array(this.contourMask),
       pose: { ...this.pose },
       gyroUsed: Boolean(gyro?.available),
       contourCount,

@@ -43,6 +43,9 @@ const INITIAL_CONFIG: ScanConfig = {
   showRoomBounds: true,
   showCameraPath: true,
   useNeuralDepth: true,
+  edgesOnlyMode: false,
+  requireContourFit: true,
+  minContourFit: 0.55,
 };
 
 function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -71,6 +74,9 @@ export default function App() {
   const neuralStatusRef = useRef<NeuralDepthState['status']>('idle');
   const lastNeuralSentRef = useRef(0);
   const keyframeNeededRef = useRef(false);
+  const lastContourMismatchTimeRef = useRef(0);
+  const lastContourFitRef = useRef(0);
+  const lastRejectedCountRef = useRef(0);
 
   const isMobile = useMemo(() => isMobileBrowser(), []);
 
@@ -130,6 +136,10 @@ export default function App() {
     cubeCellCount: 0,
     contourCellCount: 0,
     alignmentResidualCm: 0,
+    contourFitScore: 0,
+    contourAcceptedCount: 0,
+    contourRejectedCount: 0,
+    anchoredEdgeCount: 0,
     roomDimensions: null,
   });
 
@@ -172,6 +182,10 @@ export default function App() {
           cubeCellCount: info.cubeCellCount,
           contourCellCount: info.contourCellCount,
           keyframeCount: info.keyframeCount,
+          contourFitScore: info.contourFitScore,
+          contourAcceptedCount: info.contourAcceptedCount,
+          contourRejectedCount: info.contourRejectedCount,
+          anchoredEdgeCount: info.anchoredEdgeCount,
           roomDimensions: info.roomDimensions,
         }));
       }
@@ -255,15 +269,21 @@ export default function App() {
             if (wantsFusion && resolved.snapshot && viewport) {
               manualKeyframePendingRef.current = false;
               keyframeNeededRef.current = false;
-              firstKeyframeCapturedRef.current = true;
               const res = viewport.fuseSyncedNeuralKeyframe(
                 resolved.snapshot,
                 resolved.disparity,
                 cfg
               );
-              engine.applyAlignedPoseCorrection(res.alignedPose);
-              engine.markKeyframeCaptured(res.alignedPose);
-              residualCm = res.residualCm;
+              lastContourFitRef.current = res.fitScore;
+              lastRejectedCountRef.current = res.contourRejectedCount;
+              if (res.accepted) {
+                firstKeyframeCapturedRef.current = true;
+                engine.applyAlignedPoseCorrection(resolved.snapshot.pose, res.alignedPose);
+                engine.markKeyframeCaptured(res.alignedPose);
+                residualCm = res.residualCm;
+              } else {
+                lastContourMismatchTimeRef.current = performance.now();
+              }
             }
           }
 
@@ -521,12 +541,16 @@ export default function App() {
         }
       }
 
-      // Compute green/red tracking health for camera position & movement velocity
+      // Compute green/red tracking health for camera position, velocity & contour fit
       const angVel = currentGyro?.available ? currentGyro.angularVelocityDegSec : 0;
       const tooFast = depthFrame.motionVelocity > 8.2 || (isMobile && angVel > 68);
+      const hasStrongContours = depthFrame.contourCount >= 40;
       const badPosition =
-        depthFrame.features.length < 18 ||
-        (depthFrame.features.length > 0 && depthFrame.avgConfidence < 0.22);
+        depthFrame.features.length < (hasStrongContours ? 8 : 14) ||
+        (depthFrame.features.length > 0 && depthFrame.avgConfidence < 0.16 && !hasStrongContours);
+      const recentContourMismatch =
+        cfg.requireContourFit &&
+        performance.now() - lastContourMismatchTimeRef.current < 1800;
 
       if (tooFast) {
         setTrackingHealth({
@@ -540,15 +564,25 @@ export default function App() {
         setTrackingHealth({
           status: 'bad_position',
           emoji: '🔴',
-          message: 'Bad camera position — aim at textured area',
+          message: 'Bad camera position — aim at wall corners or lights',
+          velocityPx: depthFrame.motionVelocity,
+          angularVelocityDeg: angVel,
+        });
+      } else if (recentContourMismatch) {
+        setTrackingHealth({
+          status: 'contour_mismatch',
+          emoji: '🔴',
+          message: `Contours mismatch (${lastContourFitRef.current}% fit) — realign to saved edges`,
           velocityPx: depthFrame.motionVelocity,
           angularVelocityDeg: angVel,
         });
       } else {
+        const fitLabel =
+          lastContourFitRef.current > 0 ? ` · Contours locked (${lastContourFitRef.current}%)` : '';
         setTrackingHealth({
           status: 'good',
           emoji: '🟢',
-          message: currentGyro?.available ? 'Steady · Gyro locked' : 'Steady tracking',
+          message: `${currentGyro?.available ? 'Steady · Gyro locked' : 'Steady tracking'}${fitLabel}`,
           velocityPx: depthFrame.motionVelocity,
           angularVelocityDeg: angVel,
         });
@@ -559,7 +593,7 @@ export default function App() {
         isSteady &&
         cfg.isScanningSpace &&
         !firstKeyframeCapturedRef.current &&
-        depthFrame.features.length >= 10;
+        (depthFrame.features.length >= 7 || depthFrame.contourCount >= 45);
       const shouldQueueKeyframe =
         manualKeyframePendingRef.current ||
         needsFirstAnchor ||
@@ -571,17 +605,15 @@ export default function App() {
         keyframeNeededRef.current = true;
       }
 
-      // Only fuse synchronous CV keyframes when AI Depth is disabled or unavailable;
-      // when AI Depth is active/ready, fuseSyncedNeuralKeyframe runs on exact frameId match!
-      const useNeuralPipeline =
-        cfg.useNeuralDepth && neuralStatusRef.current !== 'error';
-      const captureSyncCvKeyframe = !useNeuralPipeline && shouldQueueKeyframe;
+      // Only commit synchronous CV keyframes when AI Depth is explicitly turned off or failed,
+      // preventing heuristic CV depth from poisoning Contour Memory while AI weights finish loading.
+      const captureSyncCvKeyframe =
+        (!cfg.useNeuralDepth || neuralStatusRef.current === 'error') &&
+        shouldQueueKeyframe;
 
       if (captureSyncCvKeyframe) {
         manualKeyframePendingRef.current = false;
         keyframeNeededRef.current = false;
-        firstKeyframeCapturedRef.current = true;
-        engine.markKeyframeCaptured();
       }
 
       const geoCounts = viewport.updateFromDepthFrame(
@@ -590,6 +622,17 @@ export default function App() {
         captureSyncCvKeyframe,
         Boolean(currentGyro?.available)
       );
+
+      if (captureSyncCvKeyframe) {
+        lastContourFitRef.current = geoCounts.contourFitScore;
+        if (geoCounts.contourRejectedCount > lastRejectedCountRef.current) {
+          lastRejectedCountRef.current = geoCounts.contourRejectedCount;
+          lastContourMismatchTimeRef.current = performance.now();
+        } else {
+          firstKeyframeCapturedRef.current = true;
+          engine.markKeyframeCaptured();
+        }
+      }
 
       fpsAccumulator += dt;
       frameCounter++;
@@ -611,6 +654,10 @@ export default function App() {
         cubeCellCount: geoCounts.cubeCellCount,
         contourCellCount: geoCounts.contourCellCount,
         alignmentResidualCm: geoCounts.alignmentResidualCm,
+        contourFitScore: geoCounts.contourFitScore,
+        contourAcceptedCount: geoCounts.contourAcceptedCount,
+        contourRejectedCount: geoCounts.contourRejectedCount,
+        anchoredEdgeCount: geoCounts.anchoredEdgeCount,
         roomDimensions: geoCounts.roomDimensions,
       });
     };
@@ -654,6 +701,9 @@ export default function App() {
     viewportRef.current?.clearAccumulatedSpace();
     engineRef.current?.resetTracking();
     firstKeyframeCapturedRef.current = false;
+    lastContourMismatchTimeRef.current = 0;
+    lastContourFitRef.current = 0;
+    lastRejectedCountRef.current = 0;
     gyroTrackerRef.current?.resetBaseline();
     const blank = Array(TOTAL_360_SECTORS).fill(false);
     sectors360Ref.current = blank;
@@ -666,6 +716,10 @@ export default function App() {
       cubeCellCount: 0,
       contourCellCount: 0,
       alignmentResidualCm: 0,
+      contourFitScore: 0,
+      contourAcceptedCount: 0,
+      contourRejectedCount: 0,
+      anchoredEdgeCount: 0,
       roomDimensions: null,
     }));
   };
@@ -844,6 +898,27 @@ export default function App() {
                 <span className="text-cyan-300/90">
                   {stats.contourCellCount.toLocaleString()} edges
                 </span>
+              </>
+            )}
+            {(stats.anchoredEdgeCount > 0 || stats.contourFitScore > 0) && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={
+                    stats.contourFitScore >= Math.round(config.minContourFit * 100)
+                      ? 'text-emerald-300'
+                      : 'text-rose-300'
+                  }
+                >
+                  Fit {stats.contourFitScore}% · {stats.anchoredEdgeCount.toLocaleString()} anchors
+                  {stats.contourRejectedCount > 0 ? ` · ${stats.contourRejectedCount} rejected` : ''}
+                </span>
+              </>
+            )}
+            {config.edgesOnlyMode && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-cyan-300">Edges Only</span>
               </>
             )}
             {stats.roomDimensions && (

@@ -22,11 +22,10 @@ export interface SpatialCubeCell {
 }
 
 /**
- * Unified 3D Surfel & TSDF Cube Space Entity (OpenMVS + COLMAP MVS principles):
+ * Unified 3D Surfel Cube Space Entity (COLMAP + AliceVision MVS principles):
  * - Fuses multi-view observations via geometric confidence weighting (cos(θ)/Z²)
  * - Stores perspective surfel radius and surface normals for Spark 2DGS rendering
  * - Supports O(1) 3×3×3 voxel lookup for real-time Point-to-Plane ICP alignment
- * - Carves transient ghost haze from empty free-space rays along new observations
  * - Runs bilateral surfel-normal smoothing to flatten walls while preserving sharp 90° edges
  */
 export class SpatialCubeGrid {
@@ -183,60 +182,7 @@ export class SpatialCubeGrid {
   }
 
   /**
-   * TSDF / OpenMVS Free-Space Carving:
-   * Marches along viewing rays toward confident surfaces and deletes transient
-   * single-view ghost haze sitting in confirmed empty space.
-   */
-  carveFreeSpaceRay(
-    camX: number,
-    camY: number,
-    camZ: number,
-    wx: number,
-    wy: number,
-    wz: number,
-    keyframeId: number
-  ): number {
-    const dx = wx - camX;
-    const dy = wy - camY;
-    const dz = wz - camZ;
-    const dist = Math.hypot(dx, dy, dz);
-    if (dist < 0.7) return 0;
-
-    const s = this.cubeSize;
-    const clearEnd = dist - s * 3.2;
-    const stepLen = Math.max(s * 2.1, 0.11);
-    const invD = 1 / dist;
-    const ux = dx * invD;
-    const uy = dy * invD;
-    const uz = dz * invD;
-
-    let carved = 0;
-    for (let t = Math.max(0.38, dist * 0.32); t < clearEnd; t += stepLen) {
-      const rx = camX + ux * t;
-      const ry = camY + uy * t;
-      const rz = camZ + uz * t;
-      const ix = Math.round(rx / s);
-      const iy = Math.round(ry / s);
-      const iz = Math.round(rz / s);
-      const key = `${ix},${iy},${iz}`;
-      const cell = this.cells.get(key);
-      if (!cell) continue;
-      if (cell.lastKeyframeId === keyframeId) continue;
-
-      // Only carve weak low-consensus transient cells so real thin foreground stays intact
-      if (cell.viewCount <= 1 && cell.weight < 1.35) {
-        cell.weight -= 0.75;
-        if (cell.weight <= 0.25) {
-          this.cells.delete(key);
-          carved++;
-        }
-      }
-    }
-    return carved;
-  }
-
-  /**
-   * OpenMVS / COLMAP Surfel Refinement:
+   * AliceVision / COLMAP Surfel Refinement:
    * Bilateral normal & position smoothing across adjacent agreeing cells so walls,
    * floors, and furniture look cleanly surfaced rather than jittered noise.
    */
