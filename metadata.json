@@ -1,0 +1,6 @@
+{
+  "name": "DepthField",
+  "description": "Real-time webcam 3D spatial scanner using optical flow visual odometry, depth reconstruction, and interactive Three.js point cloud, mesh, and voxel rendering.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

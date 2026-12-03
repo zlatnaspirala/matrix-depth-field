@@ -1,0 +1,998 @@
+import type {
+  CameraIntrinsics,
+  CameraPose,
+  DepthFrame,
+  FrameSnapshot,
+  GyroReading,
+  ScanConfig,
+  TrackedFeature,
+} from '../types/scanner';
+import { createCameraIntrinsics } from './multiViewAligner';
+
+/**
+ * Neural-MVS Optical Flow & Snapshot Synchronization Engine:
+ * 1. Exact pinhole camera kinematics matching 3D unprojection (fx = fy = h / (2*tan(fov/2)))
+ * 2. Coarse-to-fine Lucas-Kanade optical flow with MAD outlier rejection
+ * 3. Temporal Frame Snapshot Ring Buffer so async Depth Anything V2 predictions
+ *    pair 1:1 with the exact RGBA image and CameraPose that produced them
+ * 4. Flow-warped disparity propagation for smooth 30fps preview between AI inferences
+ * 5. Geometric CV fallback producing calibrated disparity when AI is disabled/loading
+ */
+export class SpatialVisionEngine {
+  readonly width: number;
+  readonly height: number;
+  readonly intrinsics: CameraIntrinsics;
+
+  private prevLuma: Float32Array;
+  private currLuma: Float32Array;
+  private halfPrevLuma: Float32Array;
+  private halfCurrLuma: Float32Array;
+  private currRgba: Uint8ClampedArray;
+
+  private gradX: Float32Array;
+  private gradY: Float32Array;
+  private sharpnessMap: Float32Array;
+  private smoothSharpness: Float32Array;
+  private parallaxDepth: Float32Array;
+  private rawDepth: Float32Array;
+  private smoothedDepth: Float32Array;
+  private tempDepth: Float32Array;
+  private liveDisparity: Float32Array;
+  private warpedDisparity: Float32Array;
+  private confidence: Float32Array;
+  private contourMask: Uint8Array;
+
+  private ceilingSeamRow: Float32Array;
+  private floorSeamRow: Float32Array;
+  private colCornerScore: Float32Array;
+
+  private neuralDisparity: Float32Array;
+  private neuralDisparityMin = 0;
+  private neuralDisparityMax = 1;
+  private hasNeuralDepth = false;
+  private neuralDepthUpdatedAt = 0;
+  private neuralPoseAtCapture: CameraPose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
+
+  private frameSeq = 0;
+  private snapshotRing: FrameSnapshot[] = [];
+  private readonly maxSnapshots = 12;
+
+  private hasPrevFrame = false;
+  private pose: CameraPose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
+  private lastKeyframePose: CameraPose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
+
+  private offscreenCanvas: HTMLCanvasElement;
+  private offscreenCtx: CanvasRenderingContext2D;
+
+  constructor(width = 192, height = 144) {
+    this.width = width;
+    this.height = height;
+    this.intrinsics = createCameraIntrinsics(width, height, 56);
+
+    const len = width * height;
+    const halfLen = (width >> 1) * (height >> 1);
+
+    this.prevLuma = new Float32Array(len);
+    this.currLuma = new Float32Array(len);
+    this.halfPrevLuma = new Float32Array(halfLen);
+    this.halfCurrLuma = new Float32Array(halfLen);
+    this.currRgba = new Uint8ClampedArray(len * 4);
+
+    this.gradX = new Float32Array(len);
+    this.gradY = new Float32Array(len);
+    this.sharpnessMap = new Float32Array(len);
+    this.smoothSharpness = new Float32Array(len);
+    this.parallaxDepth = new Float32Array(len);
+    this.rawDepth = new Float32Array(len);
+    this.smoothedDepth = new Float32Array(len);
+    this.tempDepth = new Float32Array(len);
+    this.liveDisparity = new Float32Array(len);
+    this.warpedDisparity = new Float32Array(len);
+    this.confidence = new Float32Array(len);
+    this.contourMask = new Uint8Array(len);
+
+    this.ceilingSeamRow = new Float32Array(width);
+    this.floorSeamRow = new Float32Array(width);
+    this.colCornerScore = new Float32Array(width);
+    this.neuralDisparity = new Float32Array(len);
+
+    this.offscreenCanvas = document.createElement('canvas');
+    this.offscreenCanvas.width = width;
+    this.offscreenCanvas.height = height;
+    const ctx = this.offscreenCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('Could not initialize 2D analysis context');
+    }
+    this.offscreenCtx = ctx;
+    this.parallaxDepth.fill(0.45);
+  }
+
+  resetTracking(): void {
+    this.hasPrevFrame = false;
+    this.hasNeuralDepth = false;
+    this.snapshotRing = [];
+    this.pose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
+    this.lastKeyframePose = { ...this.pose };
+    this.parallaxDepth.fill(0.45);
+    this.smoothedDepth.fill(0.45);
+  }
+
+  applyAlignedPoseCorrection(corrected: CameraPose): void {
+    // Gently fold ICP pose correction back into visual odometry state so drift never accumulates
+    this.pose.x = this.pose.x * 0.45 + corrected.x * 0.55;
+    this.pose.y = this.pose.y * 0.45 + corrected.y * 0.55;
+    this.pose.z = this.pose.z * 0.45 + corrected.z * 0.55;
+    this.pose.yaw = this.pose.yaw * 0.45 + corrected.yaw * 0.55;
+    this.pose.pitch = this.pose.pitch * 0.45 + corrected.pitch * 0.55;
+    this.pose.roll = this.pose.roll * 0.45 + corrected.roll * 0.55;
+  }
+
+  markKeyframeCaptured(poseOverride?: CameraPose): void {
+    this.lastKeyframePose = poseOverride ? { ...poseOverride } : { ...this.pose };
+  }
+
+  getPose(): CameraPose {
+    return { ...this.pose };
+  }
+
+  /**
+   * Pairs an asynchronous Depth Anything V2 raw disparity tensor with its exact captured
+   * FrameSnapshot (matching frameId), resampling to engine dimensions cleanly.
+   */
+  resolveNeuralDisparity(
+    frameId: number,
+    rawDisp: Float32Array,
+    srcW: number,
+    srcH: number
+  ): { snapshot: FrameSnapshot | null; disparity: Float32Array } {
+    const w = this.width;
+    const h = this.height;
+    const resampled = new Float32Array(w * h);
+
+    if (srcW === w && srcH === h && rawDisp.length === w * h) {
+      resampled.set(rawDisp);
+    } else {
+      for (let y = 0; y < h; y++) {
+        const sy = (y / Math.max(1, h - 1)) * (srcH - 1);
+        const y0 = Math.floor(sy);
+        const y1 = Math.min(srcH - 1, y0 + 1);
+        const fy = sy - y0;
+        for (let x = 0; x < w; x++) {
+          const sx = (x / Math.max(1, w - 1)) * (srcW - 1);
+          const x0 = Math.floor(sx);
+          const x1 = Math.min(srcW - 1, x0 + 1);
+          const fx = sx - x0;
+
+          const d00 = rawDisp[y0 * srcW + x0];
+          const d10 = rawDisp[y0 * srcW + x1];
+          const d01 = rawDisp[y1 * srcW + x0];
+          const d11 = rawDisp[y1 * srcW + x1];
+          const top = d00 + (d10 - d00) * fx;
+          const bot = d01 + (d11 - d01) * fx;
+          resampled[y * w + x] = top + (bot - top) * fy;
+        }
+      }
+    }
+
+    // Track robust bounds for viewfinder visualization while keeping raw disparity untouched
+    let minD = Infinity;
+    let maxD = -Infinity;
+    for (let i = 0; i < resampled.length; i += 2) {
+      const v = resampled[i];
+      if (v < minD) minD = v;
+      if (v > maxD) maxD = v;
+    }
+
+    const snapshot = this.snapshotRing.find((s) => s.frameId === frameId) ?? null;
+
+    this.neuralDisparity.set(resampled);
+    this.neuralDisparityMin = Number.isFinite(minD) ? minD : 0;
+    this.neuralDisparityMax = Number.isFinite(maxD) ? maxD : 1;
+    this.hasNeuralDepth = true;
+    this.neuralDepthUpdatedAt = performance.now();
+    if (snapshot) {
+      this.neuralPoseAtCapture = { ...snapshot.pose };
+    } else {
+      this.neuralPoseAtCapture = { ...this.pose };
+    }
+
+    return { snapshot, disparity: resampled };
+  }
+
+  prepareInferenceFrame(outW = 252, outH = 196): {
+    frameId: number;
+    rgbaBuffer: ArrayBuffer;
+    width: number;
+    height: number;
+  } | null {
+    const latest = this.snapshotRing[this.snapshotRing.length - 1];
+    if (!latest) return null;
+
+    // Upsample cleanly onto ViT patch-14 compatible grid (e.g. 252x196)
+    const tmpCanvas = document.createElement('canvas');
+    tmpCanvas.width = outW;
+    tmpCanvas.height = outH;
+    const tCtx = tmpCanvas.getContext('2d');
+    if (!tCtx) return null;
+    tCtx.drawImage(this.offscreenCanvas, 0, 0, outW, outH);
+    const scaled = tCtx.getImageData(0, 0, outW, outH).data;
+    const copy = new Uint8ClampedArray(scaled);
+
+    return {
+      frameId: latest.frameId,
+      rgbaBuffer: copy.buffer,
+      width: outW,
+      height: outH,
+    };
+  }
+
+  processVideoFrame(
+    source: HTMLVideoElement | HTMLCanvasElement,
+    config: ScanConfig,
+    gyro?: GyroReading
+  ): DepthFrame | null {
+    const w = this.width;
+    const h = this.height;
+
+    if (source instanceof HTMLVideoElement) {
+      if (source.readyState < 2 || source.videoWidth === 0) return null;
+    }
+
+    this.frameSeq++;
+    const frameId = this.frameSeq;
+
+    this.offscreenCtx.save();
+    if (config.mirrorWebcam) {
+      this.offscreenCtx.translate(w, 0);
+      this.offscreenCtx.scale(-1, 1);
+    }
+    this.offscreenCtx.drawImage(source, 0, 0, w, h);
+    this.offscreenCtx.restore();
+
+    const imageData = this.offscreenCtx.getImageData(0, 0, w, h);
+    const rgba = imageData.data;
+    this.currRgba.set(rgba);
+
+    // 1. Luminance extraction
+    for (let i = 0, p = 0; i < rgba.length; i += 4, p++) {
+      this.currLuma[p] =
+        (0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2]) / 255;
+    }
+
+    // Half-resolution pyramid for coarse optical flow
+    const hw = w >> 1;
+    const hh = h >> 1;
+    for (let y = 0; y < hh; y++) {
+      const y2 = y * 2;
+      for (let x = 0; x < hw; x++) {
+        const x2 = x * 2;
+        const idx = y2 * w + x2;
+        this.halfCurrLuma[y * hw + x] =
+          0.25 *
+          (this.currLuma[idx] +
+            this.currLuma[idx + 1] +
+            this.currLuma[idx + w] +
+            this.currLuma[idx + w + 1]);
+      }
+    }
+
+    // 2. Spatial gradients and local structural edge energy
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const idx = row + x;
+        const gx = 0.5 * (this.currLuma[idx + 1] - this.currLuma[idx - 1]);
+        const gy = 0.5 * (this.currLuma[idx + w] - this.currLuma[idx - w]);
+        this.gradX[idx] = gx;
+        this.gradY[idx] = gy;
+        this.sharpnessMap[idx] = Math.min(1, Math.hypot(gx, gy) * 2.2);
+      }
+    }
+
+    this.boxSmoothMap(this.sharpnessMap, this.smoothSharpness, w, h, 3);
+
+    // 3. Grid-based Shi-Tomasi corner selection + Coarse-to-Fine Lucas-Kanade Optical Flow
+    const features: TrackedFeature[] = [];
+    let parallaxEnergy = 0;
+    let motionVelocity = 0;
+    let avgConfidence = 0;
+
+    if (this.hasPrevFrame) {
+      const gridCols = 14;
+      const gridRows = 10;
+      const cellW = Math.floor((w - 16) / gridCols);
+      const cellH = Math.floor((h - 16) / gridRows);
+
+      const flowSamples: { x: number; y: number; dx: number; dy: number; conf: number }[] = [];
+
+      for (let gyCell = 0; gyCell < gridRows; gyCell++) {
+        for (let gxCell = 0; gxCell < gridCols; gxCell++) {
+          const startX = 8 + gxCell * cellW;
+          const startY = 8 + gyCell * cellH;
+
+          let bestX = startX + (cellW >> 1);
+          let bestY = startY + (cellH >> 1);
+          let bestScore = 0.002;
+
+          for (let py = startY; py < startY + cellH; py += 2) {
+            for (let px = startX; px < startX + cellW; px += 2) {
+              const idx = py * w + px;
+              const gx = this.gradX[idx];
+              const gy = this.gradY[idx];
+              const score = gx * gx + gy * gy;
+              if (score > bestScore) {
+                bestScore = score;
+                bestX = px;
+                bestY = py;
+              }
+            }
+          }
+
+          if (bestScore <= 0.0022) continue;
+
+          const hx = bestX >> 1;
+          const hy = bestY >> 1;
+          let vx = 0;
+          let vy = 0;
+
+          if (hx > 3 && hx < hw - 4 && hy > 3 && hy < hh - 4) {
+            const coarse = this.solveLucasKanade(
+              this.halfPrevLuma,
+              this.halfCurrLuma,
+              hw,
+              hx,
+              hy,
+              3,
+              0,
+              0
+            );
+            vx = coarse.dx * 2;
+            vy = coarse.dy * 2;
+          }
+
+          const fine = this.solveLucasKanade(
+            this.prevLuma,
+            this.currLuma,
+            w,
+            bestX,
+            bestY,
+            4,
+            vx,
+            vy
+          );
+
+          if (fine.valid) {
+            const totalDx = vx + fine.dx;
+            const totalDy = vy + fine.dy;
+            const mag = Math.hypot(totalDx, totalDy);
+            if (mag < 14) {
+              flowSamples.push({
+                x: bestX,
+                y: bestY,
+                dx: totalDx,
+                dy: totalDy,
+                conf: fine.confidence,
+              });
+            }
+          }
+        }
+      }
+
+      if (flowSamples.length >= 10) {
+        const dxs = flowSamples.map((s) => s.dx).sort((a, b) => a - b);
+        const dys = flowSamples.map((s) => s.dy).sort((a, b) => a - b);
+        const mid = Math.floor(flowSamples.length / 2);
+        const rawMedianDx = dxs[mid];
+        const rawMedianDy = dys[mid];
+
+        // MAD-trimmed average (much smoother than raw median, immune to moving hands)
+        const devX = flowSamples.map((s) => Math.abs(s.dx - rawMedianDx)).sort((a, b) => a - b);
+        const devY = flowSamples.map((s) => Math.abs(s.dy - rawMedianDy)).sort((a, b) => a - b);
+        const madX = Math.max(0.35, devX[mid] * 1.9);
+        const madY = Math.max(0.35, devY[mid] * 1.9);
+
+        let sumDx = 0;
+        let sumDy = 0;
+        let inlierWeight = 0;
+        for (let i = 0; i < flowSamples.length; i++) {
+          const s = flowSamples[i];
+          if (Math.abs(s.dx - rawMedianDx) <= madX && Math.abs(s.dy - rawMedianDy) <= madY) {
+            sumDx += s.dx * s.conf;
+            sumDy += s.dy * s.conf;
+            inlierWeight += s.conf;
+          }
+        }
+        const medianDx = inlierWeight > 0 ? sumDx / inlierWeight : rawMedianDx;
+        const medianDy = inlierWeight > 0 ? sumDy / inlierWeight : rawMedianDy;
+
+        // Forward/backward divergence around principal point
+        let divSum = 0;
+        let divWeight = 0;
+        const cx = this.intrinsics.cx;
+        const cy = this.intrinsics.cy;
+        for (let i = 0; i < flowSamples.length; i++) {
+          const s = flowSamples[i];
+          const rx = s.x - cx;
+          const ry = s.y - cy;
+          const r2 = rx * rx + ry * ry;
+          if (r2 > 225) {
+            const proj = ((s.dx - medianDx) * rx + (s.dy - medianDy) * ry) / r2;
+            if (Math.abs(proj) < 0.08) {
+              divSum += proj;
+              divWeight += 1;
+            }
+          }
+        }
+        const divergence = divWeight > 6 ? divSum / divWeight : 0;
+
+        const motionMag = Math.hypot(medianDx, medianDy);
+        motionVelocity = motionMag;
+        parallaxEnergy = Math.min(1, motionMag / 4.5);
+
+        let confSum = 0;
+        for (let i = 0; i < flowSamples.length; i++) {
+          confSum += flowSamples[i].conf;
+        }
+        avgConfidence = confSum / flowSamples.length;
+
+        const useGyroPose = Boolean(gyro?.available && config.isScanningSpace);
+        if (useGyroPose && gyro) {
+          this.pose.yaw = gyro.yaw;
+          this.pose.pitch = gyro.pitch;
+          this.pose.roll = gyro.roll;
+          if (config.scan360Type === 'room') {
+            this.pose.x = 0;
+            this.pose.y = 0;
+            this.pose.z = 0;
+          } else if (config.scan360Type === 'object') {
+            const r = config.objectRadius;
+            const theta = this.pose.yaw;
+            this.pose.x = Math.sin(theta) * r;
+            this.pose.z = -r + Math.cos(theta) * r;
+            this.pose.y = -Math.sin(this.pose.pitch) * r * 0.35;
+          } else if (Math.abs(divergence) > 0.0036 && motionMag < 3.5) {
+            const stepForward = Math.max(-0.08, Math.min(0.08, divergence * 1.45));
+            const cosY = Math.cos(this.pose.yaw);
+            const sinY = Math.sin(this.pose.yaw);
+            this.pose.x -= sinY * stepForward;
+            this.pose.z += cosY * stepForward;
+          }
+        } else if (
+          config.isScanningSpace &&
+          flowSamples.length >= 12 &&
+          avgConfidence > 0.22
+        ) {
+          // Exact pinhole rotation kinematics matched to intrinsics.fx / fy
+          const effDx = Math.abs(medianDx) > 0.36 ? medianDx - Math.sign(medianDx) * 0.36 : 0;
+          const effDy = Math.abs(medianDy) > 0.36 ? medianDy - Math.sign(medianDy) * 0.36 : 0;
+
+          const yawDelta = Math.atan2(effDx, this.intrinsics.fx);
+          const pitchDelta = Math.atan2(effDy, this.intrinsics.fy);
+
+          this.pose.yaw += yawDelta;
+          this.pose.pitch = Math.max(-0.78, Math.min(0.78, this.pose.pitch + pitchDelta));
+
+          if (config.scan360Type === 'room') {
+            this.pose.x = 0;
+            this.pose.y = 0;
+            this.pose.z = 0;
+          } else if (config.scan360Type === 'object') {
+            const r = config.objectRadius;
+            const theta = this.pose.yaw;
+            this.pose.x = Math.sin(theta) * r;
+            this.pose.z = -r + Math.cos(theta) * r;
+            this.pose.y = -Math.sin(this.pose.pitch) * r * 0.35;
+          } else if (Math.abs(divergence) > 0.0038 && motionMag < 2.8) {
+            const stepForward = Math.max(-0.065, Math.min(0.065, divergence * 1.4));
+            const cosY = Math.cos(this.pose.yaw);
+            const sinY = Math.sin(this.pose.yaw);
+            this.pose.x -= sinY * stepForward;
+            this.pose.z += cosY * stepForward;
+            this.pose.y *= 0.95;
+          }
+        }
+
+        for (let i = 0; i < flowSamples.length; i++) {
+          const s = flowSamples[i];
+          const resDx = s.dx - medianDx;
+          const resDy = s.dy - medianDy;
+          const residual = Math.hypot(resDx, resDy);
+          const parallaxCue = Math.min(0.75, residual * 0.22 * s.conf);
+
+          features.push({
+            x: s.x / w,
+            y: s.y / h,
+            dx: s.dx,
+            dy: s.dy,
+            confidence: s.conf,
+            depthEstimate: parallaxCue,
+          });
+
+          if (s.conf > 0.38 && residual < 4.5) {
+            const radius = 12;
+            const minX = Math.max(0, Math.floor(s.x - radius));
+            const maxX = Math.min(w - 1, Math.ceil(s.x + radius));
+            const minY = Math.max(0, Math.floor(s.y - radius));
+            const maxY = Math.min(h - 1, Math.ceil(s.y + radius));
+
+            for (let py = minY; py <= maxY; py++) {
+              for (let px = minX; px <= maxX; px++) {
+                const dist2 = (px - s.x) * (px - s.x) + (py - s.y) * (py - s.y);
+                if (dist2 <= radius * radius) {
+                  const idx = py * w + px;
+                  const wgt = (1 - dist2 / (radius * radius)) * 0.14 * parallaxEnergy;
+                  this.parallaxDepth[idx] =
+                    this.parallaxDepth[idx] * (1 - wgt) + (0.36 + parallaxCue * 0.45) * wgt;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Disparity / Depth Synthesis:
+    // When AI Neural Depth is ready, warp latest neural disparity by incremental camera rotation
+    // so live preview stays edge-locked to currRgba instead of lagging behind!
+    const neuralFresh =
+      config.useNeuralDepth &&
+      this.hasNeuralDepth &&
+      performance.now() - this.neuralDepthUpdatedAt < 2500;
+
+    if (neuralFresh) {
+      const dYaw = this.pose.yaw - this.neuralPoseAtCapture.yaw;
+      const dPitch = this.pose.pitch - this.neuralPoseAtCapture.pitch;
+      // Rotate pixel grid from current frame back into capture frame coordinates
+      const shiftX = -Math.tan(dYaw) * this.intrinsics.fx;
+      const shiftY = Math.tan(dPitch) * this.intrinsics.fy;
+      const span = Math.max(1e-3, this.neuralDisparityMax - this.neuralDisparityMin);
+
+      for (let y = 0; y < h; y++) {
+        const sy = Math.max(0, Math.min(h - 1, y - shiftY));
+        const y0 = Math.floor(sy);
+        const y1 = Math.min(h - 1, y0 + 1);
+        const fy = sy - y0;
+        const row = y * w;
+        for (let x = 0; x < w; x++) {
+          const sx = Math.max(0, Math.min(w - 1, x - shiftX));
+          const x0 = Math.floor(sx);
+          const x1 = Math.min(w - 1, x0 + 1);
+          const fx = sx - x0;
+
+          const d00 = this.neuralDisparity[y0 * w + x0];
+          const d10 = this.neuralDisparity[y0 * w + x1];
+          const d01 = this.neuralDisparity[y1 * w + x0];
+          const d11 = this.neuralDisparity[y1 * w + x1];
+          const disp = d00 + (d10 - d00) * fx + (d01 + (d11 - d01) * fx - (d00 + (d10 - d00) * fx)) * fy;
+
+          const idx = row + x;
+          this.warpedDisparity[idx] = disp;
+          this.liveDisparity[idx] = disp;
+          this.rawDepth[idx] = Math.max(0.04, Math.min(0.98, (disp - this.neuralDisparityMin) / span));
+          this.confidence[idx] = 0.92;
+        }
+      }
+      this.smoothedDepth.set(this.rawDepth);
+    } else {
+      if (config.scan360Type === 'object') {
+        this.computeObjectDepth(w, h, rgba);
+      } else {
+        this.computeArchitecturalRoomDepth(w, h, config.parallaxWeight * parallaxEnergy * 0.45);
+      }
+      const passes = Math.max(2, Math.min(4, Math.round(config.smoothing) + 1));
+      this.smoothedDepth.set(this.rawDepth);
+      for (let p = 0; p < passes; p++) {
+        this.bilateralPassHorizontal(w, h);
+        this.bilateralPassVertical(w, h);
+      }
+      // Express CV depth as normalized disparity scale compatible with MultiViewAligner
+      for (let i = 0; i < w * h; i++) {
+        this.liveDisparity[i] = 0.25 + this.smoothedDepth[i] * 0.95;
+      }
+    }
+
+    // 5. Structural Contour & Edge Detection
+    this.contourMask.fill(0);
+    let contourCount = 0;
+    for (let y = 2; y < h - 2; y++) {
+      const row = y * w;
+      for (let x = 2; x < w - 2; x++) {
+        const idx = row + x;
+        const gx = Math.abs(this.gradX[idx]);
+        const gy = Math.abs(this.gradY[idx]);
+        const gradMag = gx + gy;
+
+        const ddx = Math.abs(this.smoothedDepth[idx + 1] - this.smoothedDepth[idx - 1]);
+        const ddy = Math.abs(this.smoothedDepth[idx + w] - this.smoothedDepth[idx - w]);
+        const depthCrease = ddx + ddy;
+
+        const isAxisEdge = (gx > 0.12 && gx > gy * 1.55) || (gy > 0.12 && gy > gx * 1.55);
+        const isCorner = gx > 0.11 && gy > 0.11;
+        if (isCorner && gradMag > 0.24) {
+          this.contourMask[idx] = 2;
+          contourCount++;
+        } else if (isAxisEdge || depthCrease > 0.055) {
+          this.contourMask[idx] = 1;
+          contourCount++;
+        }
+      }
+    }
+
+    // Save exact frame snapshot in temporal ring buffer for async AI pairing
+    const snapshot: FrameSnapshot = {
+      frameId,
+      width: w,
+      height: h,
+      rgba: new Uint8ClampedArray(rgba),
+      luma: new Float32Array(this.currLuma),
+      pose: { ...this.pose },
+      gyroUsed: Boolean(gyro?.available),
+      contourCount,
+      timestamp: performance.now(),
+    };
+    this.snapshotRing.push(snapshot);
+    if (this.snapshotRing.length > this.maxSnapshots) {
+      this.snapshotRing.shift();
+    }
+
+    this.prevLuma.set(this.currLuma);
+    this.halfPrevLuma.set(this.halfCurrLuma);
+    this.hasPrevFrame = true;
+
+    const poseDelta =
+      Math.hypot(
+        this.pose.x - this.lastKeyframePose.x,
+        this.pose.y - this.lastKeyframePose.y,
+        this.pose.z - this.lastKeyframePose.z
+      ) +
+      Math.abs(this.pose.yaw - this.lastKeyframePose.yaw) * 1.5 +
+      Math.abs(this.pose.pitch - this.lastKeyframePose.pitch) * 1.5;
+
+    return {
+      frameId,
+      width: w,
+      height: h,
+      depth: this.smoothedDepth,
+      disparity: this.liveDisparity,
+      rgba,
+      confidence: this.confidence,
+      contourMask: this.contourMask,
+      contourCount,
+      features,
+      pose: { ...this.pose },
+      parallaxEnergy,
+      motionVelocity,
+      avgConfidence,
+      keyframeRecommended: config.scan360Type !== 'none' ? poseDelta > 0.2 : poseDelta > 0.18,
+      isNeuralSynced: neuralFresh,
+    };
+  }
+
+  private computeArchitecturalRoomDepth(w: number, h: number, pBlend: number): void {
+    const ceilMinY = Math.floor(h * 0.12);
+    const ceilMaxY = Math.floor(h * 0.38);
+    const floorMinY = Math.floor(h * 0.62);
+    const floorMaxY = Math.floor(h * 0.88);
+    const midMinY = Math.floor(h * 0.24);
+    const midMaxY = Math.floor(h * 0.76);
+
+    for (let x = 0; x < w; x++) {
+      let bestCeilY = Math.floor(h * 0.22);
+      let bestCeilScore = 0.045;
+      for (let y = ceilMinY; y <= ceilMaxY; y++) {
+        const s = Math.abs(this.gradY[y * w + x]);
+        if (s > bestCeilScore) {
+          bestCeilScore = s;
+          bestCeilY = y;
+        }
+      }
+      this.ceilingSeamRow[x] = bestCeilY;
+
+      let bestFloorY = Math.floor(h * 0.72);
+      let bestFloorScore = 0.045;
+      for (let y = floorMinY; y <= floorMaxY; y++) {
+        const s = Math.abs(this.gradY[y * w + x]);
+        if (s > bestFloorScore) {
+          bestFloorScore = s;
+          bestFloorY = y;
+        }
+      }
+      this.floorSeamRow[x] = bestFloorY;
+
+      let vEnergy = 0;
+      for (let y = midMinY; y <= midMaxY; y += 2) {
+        const idx = y * w + x;
+        const gx = Math.abs(this.gradX[idx]);
+        const gy = Math.abs(this.gradY[idx]);
+        if (gx > gy * 1.4 && gx > 0.06) {
+          vEnergy += gx;
+        }
+      }
+      this.colCornerScore[x] = vEnergy / ((midMaxY - midMinY) * 0.5);
+    }
+
+    this.smoothArray1D(this.ceilingSeamRow, 9);
+    this.smoothArray1D(this.floorSeamRow, 9);
+    this.smoothArray1D(this.colCornerScore, 4);
+
+    let cornerX = w * 0.5;
+    let peakCorner = 0.025;
+    for (let x = Math.floor(w * 0.22); x <= Math.floor(w * 0.78); x++) {
+      if (this.colCornerScore[x] > peakCorner) {
+        peakCorner = this.colCornerScore[x];
+        cornerX = x;
+      }
+    }
+
+    for (let y = 0; y < h; y++) {
+      const ny = y / Math.max(1, h - 1);
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        const ceilY = this.ceilingSeamRow[x];
+        const floorY = this.floorSeamRow[x];
+
+        const distFromCorner = Math.abs(x - cornerX) / w;
+        const wallFold = 0.3 + distFromCorner * 0.24;
+
+        let layoutDepth = wallFold;
+        if (y < ceilY) {
+          const t = (ceilY - y) / Math.max(8, ceilY);
+          layoutDepth = wallFold + t * 0.36;
+        } else if (y > floorY) {
+          const t = (y - floorY) / Math.max(8, h - floorY);
+          layoutDepth = wallFold + t * 0.44;
+        }
+
+        const regEdge = this.smoothSharpness[idx];
+        const lowerForeground = ny > 0.38 ? (ny - 0.38) * 0.22 : 0;
+        const foregroundPop = Math.min(0.22, regEdge * 0.18 + lowerForeground * regEdge);
+
+        const baseDepth = layoutDepth + foregroundPop;
+        const pDiff = Math.max(-0.14, Math.min(0.18, this.parallaxDepth[idx] - 0.45));
+        const combined = baseDepth + pDiff * pBlend;
+
+        this.rawDepth[idx] = Math.max(0.08, Math.min(0.95, combined));
+        this.confidence[idx] = Math.min(1, 0.48 + regEdge * 0.32 + pBlend * 0.2);
+      }
+    }
+  }
+
+  private computeObjectDepth(w: number, h: number, rgba: Uint8ClampedArray): void {
+    let bgR = 0;
+    let bgG = 0;
+    let bgB = 0;
+    let bgSamples = 0;
+    const border = 6;
+
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        if (x < border || x >= w - border || y < border) {
+          const i4 = (y * w + x) * 4;
+          bgR += rgba[i4];
+          bgG += rgba[i4 + 1];
+          bgB += rgba[i4 + 2];
+          bgSamples++;
+        }
+      }
+    }
+    if (bgSamples > 0) {
+      bgR /= bgSamples;
+      bgG /= bgSamples;
+      bgB /= bgSamples;
+    }
+
+    for (let y = 0; y < h; y++) {
+      const ny = (y / Math.max(1, h - 1)) * 2 - 1;
+      for (let x = 0; x < w; x++) {
+        const nx = (x / Math.max(1, w - 1)) * 2 - 1;
+        const radial2 = nx * nx + ny * ny;
+        const idx = y * w + x;
+        const i4 = idx * 4;
+
+        const dr = (rgba[i4] - bgR) / 255;
+        const dg = (rgba[i4 + 1] - bgG) / 255;
+        const db = (rgba[i4 + 2] - bgB) / 255;
+        const bgDiff = Math.min(1, Math.hypot(dr, dg, db) * 1.85);
+        const centerPrior = Math.max(0, 1 - radial2 * 0.95);
+        const edgeBoost = this.smoothSharpness[idx] * 0.25;
+
+        const fgScore = Math.max(0, Math.min(1, centerPrior * 0.58 + bgDiff * 0.34 + edgeBoost));
+        this.rawDepth[idx] = 0.12 + fgScore * 0.78;
+        this.confidence[idx] = Math.min(1, 0.4 + fgScore * 0.55);
+      }
+    }
+  }
+
+  private smoothArray1D(arr: Float32Array, radius: number): void {
+    const n = arr.length;
+    const copy = new Float32Array(arr);
+    for (let i = 0; i < n; i++) {
+      let sum = 0;
+      let count = 0;
+      const a = Math.max(0, i - radius);
+      const b = Math.min(n - 1, i + radius);
+      for (let j = a; j <= b; j++) {
+        sum += copy[j];
+        count++;
+      }
+      arr[i] = sum / Math.max(1, count);
+    }
+  }
+
+  private boxSmoothMap(
+    src: Float32Array,
+    dst: Float32Array,
+    w: number,
+    h: number,
+    radius: number
+  ): void {
+    const tmp = this.tempDepth;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        let sum = 0;
+        let cnt = 0;
+        const a = Math.max(0, x - radius);
+        const b = Math.min(w - 1, x + radius);
+        for (let k = a; k <= b; k++) {
+          sum += src[row + k];
+          cnt++;
+        }
+        tmp[row + x] = sum / cnt;
+      }
+    }
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let sum = 0;
+        let cnt = 0;
+        const a = Math.max(0, y - radius);
+        const b = Math.min(h - 1, y + radius);
+        for (let k = a; k <= b; k++) {
+          sum += tmp[k * w + x];
+          cnt++;
+        }
+        dst[y * w + x] = sum / cnt;
+      }
+    }
+  }
+
+  private solveLucasKanade(
+    prev: Float32Array,
+    curr: Float32Array,
+    stride: number,
+    cx: number,
+    cy: number,
+    radius: number,
+    initVx: number,
+    initVy: number
+  ): { dx: number; dy: number; confidence: number; valid: boolean } {
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    let sxt = 0;
+    let syt = 0;
+
+    const h = curr.length / stride;
+    const tx = Math.round(cx + initVx);
+    const ty = Math.round(cy + initVy);
+
+    if (
+      tx - radius - 1 < 0 ||
+      tx + radius + 1 >= stride ||
+      ty - radius - 1 < 0 ||
+      ty + radius + 1 >= h
+    ) {
+      return { dx: 0, dy: 0, confidence: 0, valid: false };
+    }
+
+    for (let oy = -radius; oy <= radius; oy++) {
+      const py = cy + oy;
+      const qy = ty + oy;
+      for (let ox = -radius; ox <= radius; ox++) {
+        const px = cx + ox;
+        const qx = tx + ox;
+        const pIdx = py * stride + px;
+        const qIdx = qy * stride + qx;
+
+        const ix = 0.5 * (prev[pIdx + 1] - prev[pIdx - 1]);
+        const iy = 0.5 * (prev[pIdx + stride] - prev[pIdx - stride]);
+        const it = curr[qIdx] - prev[pIdx];
+
+        sxx += ix * ix;
+        syy += iy * iy;
+        sxy += ix * iy;
+        sxt += ix * it;
+        syt += iy * it;
+      }
+    }
+
+    const det = sxx * syy - sxy * sxy;
+    if (det < 1e-5) {
+      return { dx: 0, dy: 0, confidence: 0, valid: false };
+    }
+
+    const dx = (-syy * sxt + sxy * syt) / det;
+    const dy = (sxy * sxt - sxx * syt) / det;
+
+    if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+      return { dx: 0, dy: 0, confidence: 0, valid: false };
+    }
+
+    const trace = sxx + syy;
+    const confidence = Math.min(1, Math.sqrt(det) / Math.max(1e-4, trace * 0.5));
+    return { dx, dy, confidence, valid: true };
+  }
+
+  private bilateralPassHorizontal(w: number, h: number): void {
+    const src = this.smoothedDepth;
+    const dst = this.tempDepth;
+    const rgba = this.currRgba;
+
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        const i4 = idx * 4;
+        const centerD = src[idx];
+        const cR = rgba[i4] / 255;
+        const cG = rgba[i4 + 1] / 255;
+        const cB = rgba[i4 + 2] / 255;
+        let sum = centerD;
+        let wSum = 1;
+
+        for (let k = -3; k <= 3; k++) {
+          if (k === 0) continue;
+          const nx = x + k;
+          if (nx < 0 || nx >= w) continue;
+          const nIdx = row + nx;
+          const n4 = nIdx * 4;
+          const dr = rgba[n4] / 255 - cR;
+          const dg = rgba[n4 + 1] / 255 - cG;
+          const db = rgba[n4 + 2] / 255 - cB;
+          const dc2 = dr * dr + dg * dg + db * db;
+          const dd = src[nIdx] - centerD;
+          const weight = Math.exp(-(k * k) / 9.0 - dc2 / 0.018 - (dd * dd) / 0.05);
+          sum += src[nIdx] * weight;
+          wSum += weight;
+        }
+        dst[idx] = sum / wSum;
+      }
+    }
+  }
+
+  private bilateralPassVertical(w: number, h: number): void {
+    const src = this.tempDepth;
+    const dst = this.smoothedDepth;
+    const rgba = this.currRgba;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        const i4 = idx * 4;
+        const centerD = src[idx];
+        const cR = rgba[i4] / 255;
+        const cG = rgba[i4 + 1] / 255;
+        const cB = rgba[i4 + 2] / 255;
+        let sum = centerD;
+        let wSum = 1;
+
+        for (let k = -3; k <= 3; k++) {
+          if (k === 0) continue;
+          const ny = y + k;
+          if (ny < 0 || ny >= h) continue;
+          const nIdx = ny * w + x;
+          const n4 = nIdx * 4;
+          const dr = rgba[n4] / 255 - cR;
+          const dg = rgba[n4 + 1] / 255 - cG;
+          const db = rgba[n4 + 2] / 255 - cB;
+          const dc2 = dr * dr + dg * dg + db * db;
+          const dd = src[nIdx] - centerD;
+          const weight = Math.exp(-(k * k) / 9.0 - dc2 / 0.018 - (dd * dd) / 0.05);
+          sum += src[nIdx] * weight;
+          wSum += weight;
+        }
+        dst[idx] = sum / wSum;
+      }
+    }
+  }
+}
