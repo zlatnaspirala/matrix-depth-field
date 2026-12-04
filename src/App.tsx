@@ -10,6 +10,7 @@ import { PanoramaRingOverlay } from './components/PanoramaRingOverlay';
 import { AboutModal } from './components/AboutModal';
 import type {
   CameraFacingMode,
+  CameraPose,
   CameraSourceState,
   ColorMode,
   DepthFrame,
@@ -29,8 +30,8 @@ const INITIAL_CONFIG: ScanConfig = {
   densityStep: 2,
   smoothing: 2,
   pointSize: 4.4,
-  voxelSize: 0.04,
-  cubeSize: 0.04,
+  voxelSize: 0.03,
+  cubeSize: 0.03,
   parallaxWeight: 0.55,
   autoKeyframe: true,
   mirrorWebcam: false,
@@ -45,7 +46,7 @@ const INITIAL_CONFIG: ScanConfig = {
   useNeuralDepth: true,
   edgesOnlyMode: false,
   requireContourFit: true,
-  minContourFit: 0.55,
+  minContourFit: 0.42,
 };
 
 function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -77,6 +78,10 @@ export default function App() {
   const lastContourMismatchTimeRef = useRef(0);
   const lastContourFitRef = useRef(0);
   const lastRejectedCountRef = useRef(0);
+  const lastKeyframeTimeRef = useRef(0);
+  const lastFusedPoseRef = useRef<CameraPose | null>(null);
+  const latestFrameRef = useRef<DepthFrame | null>(null);
+  const latestGyroUsedRef = useRef(false);
 
   const isMobile = useMemo(() => isMobileBrowser(), []);
 
@@ -192,7 +197,7 @@ export default function App() {
     );
     viewport.setRenderMode('splats');
     viewportRef.current = viewport;
-    engineRef.current = new SpatialVisionEngine(192, 144);
+    engineRef.current = new SpatialVisionEngine(320, 240);
 
     return () => {
       viewport.dispose();
@@ -258,13 +263,35 @@ export default function App() {
             );
 
             const cfg = configRef.current;
+            let autoMoved = false;
+            if (resolved.snapshot && cfg.autoKeyframe) {
+              const prevPose = lastFusedPoseRef.current;
+              let deltaSinceFused = 999;
+              if (prevPose) {
+                let dYaw = resolved.snapshot.pose.yaw - prevPose.yaw;
+                while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+                while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+                deltaSinceFused =
+                  Math.hypot(
+                    resolved.snapshot.pose.x - prevPose.x,
+                    resolved.snapshot.pose.y - prevPose.y,
+                    resolved.snapshot.pose.z - prevPose.z
+                  ) +
+                  Math.abs(dYaw) +
+                  Math.abs(resolved.snapshot.pose.pitch - prevPose.pitch);
+              }
+              const elapsedSinceFused = performance.now() - lastKeyframeTimeRef.current;
+              autoMoved = deltaSinceFused > 0.06 || elapsedSinceFused > 600;
+            }
+
             const wantsFusion =
               cfg.useNeuralDepth &&
               cfg.isScanningSpace &&
               resolved.snapshot &&
               (manualKeyframePendingRef.current ||
                 !firstKeyframeCapturedRef.current ||
-                keyframeNeededRef.current);
+                keyframeNeededRef.current ||
+                autoMoved);
 
             if (wantsFusion && resolved.snapshot && viewport) {
               manualKeyframePendingRef.current = false;
@@ -278,7 +305,13 @@ export default function App() {
               lastRejectedCountRef.current = res.contourRejectedCount;
               if (res.accepted) {
                 firstKeyframeCapturedRef.current = true;
-                engine.applyAlignedPoseCorrection(resolved.snapshot.pose, res.alignedPose);
+                lastKeyframeTimeRef.current = performance.now();
+                lastFusedPoseRef.current = { ...res.alignedPose };
+                engine.applyAlignedPoseCorrection(
+                  resolved.snapshot.pose,
+                  res.alignedPose,
+                  resolved.snapshot.gyroUsed
+                );
                 engine.markKeyframeCaptured(res.alignedPose);
                 residualCm = res.residualCm;
               } else {
@@ -424,6 +457,7 @@ export default function App() {
 
         engineRef.current?.resetTracking();
         firstKeyframeCapturedRef.current = false;
+        lastFusedPoseRef.current = null;
         if (isMobile) {
           void gyroTrackerRef.current?.requestAndStart();
           gyroTrackerRef.current?.resetBaseline();
@@ -449,6 +483,17 @@ export default function App() {
   );
 
   const stopFeed = useCallback(() => {
+    if (
+      (viewportRef.current?.getCubeCellCount() ?? 0) === 0 &&
+      latestFrameRef.current &&
+      viewportRef.current
+    ) {
+      viewportRef.current.flushLatestFrameFallback(
+        latestFrameRef.current,
+        configRef.current,
+        latestGyroUsedRef.current
+      );
+    }
     stopMediaStream();
     setCameraState('idle');
     setConfig((prev) => ({ ...prev, isScanningSpace: false }));
@@ -462,6 +507,7 @@ export default function App() {
     }
     engineRef.current?.resetTracking();
     firstKeyframeCapturedRef.current = false;
+    lastFusedPoseRef.current = null;
     setCameraState('calibration');
     setConfig((prev) => ({ ...prev, isScanningSpace: true }));
   }, [stopMediaStream]);
@@ -504,14 +550,18 @@ export default function App() {
       const depthFrame = engine.processVideoFrame(source, cfg, currentGyro);
       if (!depthFrame) return;
 
-      // Dispatch async frame at 252x196 (ViT patch-14 multiple) to Depth Anything V2 worker when idle
+      latestFrameRef.current = depthFrame;
+      latestGyroUsedRef.current = Boolean(currentGyro?.available);
+
+      // Dispatch async frame at 224x168 (exact 4:3 ViT patch-14 multiple) ONLY when pipeline is ready and idle
       if (
         cfg.useNeuralDepth &&
+        neuralStatusRef.current === 'ready' &&
         neuralWorkerRef.current &&
         !neuralBusyRef.current &&
-        now - lastNeuralSentRef.current > 95
+        now - lastNeuralSentRef.current > 45
       ) {
-        const packet = engine.prepareInferenceFrame(252, 196);
+        const packet = engine.prepareInferenceFrame(224, 168);
         if (packet) {
           neuralBusyRef.current = true;
           lastNeuralSentRef.current = now;
@@ -543,11 +593,12 @@ export default function App() {
 
       // Compute green/red tracking health for camera position, velocity & contour fit
       const angVel = currentGyro?.available ? currentGyro.angularVelocityDegSec : 0;
-      const tooFast = depthFrame.motionVelocity > 8.2 || (isMobile && angVel > 68);
-      const hasStrongContours = depthFrame.contourCount >= 40;
+      const tooFast = depthFrame.motionVelocity > 16.5 || (isMobile && angVel > 95);
+      const hasStrongContours = depthFrame.contourCount >= 14;
       const badPosition =
-        depthFrame.features.length < (hasStrongContours ? 8 : 14) ||
-        (depthFrame.features.length > 0 && depthFrame.avgConfidence < 0.16 && !hasStrongContours);
+        depthFrame.avgConfidence < 0.08 &&
+        !hasStrongContours &&
+        depthFrame.features.length < 3;
       const recentContourMismatch =
         cfg.requireContourFit &&
         performance.now() - lastContourMismatchTimeRef.current < 1800;
@@ -593,12 +644,18 @@ export default function App() {
         isSteady &&
         cfg.isScanningSpace &&
         !firstKeyframeCapturedRef.current &&
-        (depthFrame.features.length >= 7 || depthFrame.contourCount >= 45);
+        (depthFrame.features.length >= 4 || depthFrame.contourCount >= 24);
+      const periodicSweepTrigger =
+        isSteady &&
+        cfg.isScanningSpace &&
+        cfg.autoKeyframe &&
+        now - lastKeyframeTimeRef.current > 1100;
       const shouldQueueKeyframe =
         manualKeyframePendingRef.current ||
         needsFirstAnchor ||
         (isSteady &&
           (new360SectorKeyframe ||
+            periodicSweepTrigger ||
             (cfg.isScanningSpace && cfg.autoKeyframe && depthFrame.keyframeRecommended)));
 
       if (shouldQueueKeyframe) {
@@ -630,6 +687,7 @@ export default function App() {
           lastContourMismatchTimeRef.current = performance.now();
         } else {
           firstKeyframeCapturedRef.current = true;
+          lastKeyframeTimeRef.current = now;
           engine.markKeyframeCaptured();
         }
       }
@@ -701,6 +759,7 @@ export default function App() {
     viewportRef.current?.clearAccumulatedSpace();
     engineRef.current?.resetTracking();
     firstKeyframeCapturedRef.current = false;
+    lastFusedPoseRef.current = null;
     lastContourMismatchTimeRef.current = 0;
     lastContourFitRef.current = 0;
     lastRejectedCountRef.current = 0;
@@ -753,8 +812,10 @@ export default function App() {
       const nextType = isAlreadyActive ? 'none' : type;
       const nextScanning = !isAlreadyActive;
       if (nextScanning) {
-        engineRef.current?.resetTracking();
-        gyroTrackerRef.current?.resetBaseline();
+        if ((viewportRef.current?.getCubeCellCount() ?? 0) === 0) {
+          engineRef.current?.resetTracking();
+          gyroTrackerRef.current?.resetBaseline();
+        }
         const blank = Array(TOTAL_360_SECTORS).fill(false);
         sectors360Ref.current = blank;
         setSectors360(blank);
@@ -764,7 +825,7 @@ export default function App() {
         if (type === 'object') {
           viewportRef.current?.setCameraPreset('object360');
         } else {
-          viewportRef.current?.setCameraPreset('isometric');
+          viewportRef.current?.setCameraPreset('inside360');
         }
       }
       return {

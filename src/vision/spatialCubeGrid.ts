@@ -186,7 +186,7 @@ export class SpatialCubeGrid {
    * Bilateral normal & position smoothing across adjacent agreeing cells so walls,
    * floors, and furniture look cleanly surfaced rather than jittered noise.
    */
-  refineSurfelsAndNormals(): void {
+  refineSurfelsAndNormals(smoothPositions = true): void {
     const updates = new Map<
       string,
       { nx: number; ny: number; nz: number; x: number; y: number; z: number }
@@ -216,10 +216,12 @@ export class SpatialCubeGrid {
             sumNx += nb.nx * w;
             sumNy += nb.ny * w;
             sumNz += nb.nz * w;
-            sumX += nb.x * w * 0.35;
-            sumY += nb.y * w * 0.35;
-            sumZ += nb.z * w * 0.35;
-            wSum += w * 0.35;
+            if (smoothPositions) {
+              sumX += nb.x * w * 0.35;
+              sumY += nb.y * w * 0.35;
+              sumZ += nb.z * w * 0.35;
+              wSum += w * 0.35;
+            }
           }
         }
       }
@@ -229,9 +231,9 @@ export class SpatialCubeGrid {
         nx: sumNx / nLen,
         ny: sumNy / nLen,
         nz: sumNz / nLen,
-        x: (cell.x * 1.4 + sumX / Math.max(1, wSum)) / 2.4,
-        y: (cell.y * 1.4 + sumY / Math.max(1, wSum)) / 2.4,
-        z: (cell.z * 1.4 + sumZ / Math.max(1, wSum)) / 2.4,
+        x: smoothPositions ? (cell.x * 1.4 + sumX / Math.max(1, wSum)) / 2.4 : cell.x,
+        y: smoothPositions ? (cell.y * 1.4 + sumY / Math.max(1, wSum)) / 2.4 : cell.y,
+        z: smoothPositions ? (cell.z * 1.4 + sumZ / Math.max(1, wSum)) / 2.4 : cell.z,
       });
     }
 
@@ -241,9 +243,11 @@ export class SpatialCubeGrid {
       cell.nx = u.nx;
       cell.ny = u.ny;
       cell.nz = u.nz;
-      cell.x = u.x;
-      cell.y = u.y;
-      cell.z = u.z;
+      if (smoothPositions) {
+        cell.x = u.x;
+        cell.y = u.y;
+        cell.z = u.z;
+      }
     }
   }
 
@@ -265,10 +269,11 @@ export class SpatialCubeGrid {
   /**
    * Removes isolated single-hit transient cells that lack nearby neighbors.
    */
-  pruneStrayNoise(): number {
+  pruneStrayNoise(currentKfId = 0, minAge = 0): number {
     let removed = 0;
     for (const [key, cell] of this.cells) {
       if (cell.viewCount > 1 || cell.weight > 1.4 || cell.edgeScore >= 0.5) continue;
+      if (minAge > 0 && currentKfId - cell.lastKeyframeId < minAge) continue;
 
       let neighborCount = 0;
       for (let dx = -1; dx <= 1 && neighborCount < 2; dx++) {

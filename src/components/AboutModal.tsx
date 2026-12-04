@@ -31,9 +31,15 @@ const ARCHITECTURE_CREDITS = [
     url: 'https://alicevision.org/',
   },
   {
-    name: 'Spark 2DGS · Transformers.js · Three.js',
+    name: 'JSFeat · ml-matrix',
+    author: 'Eugene Zatepyakin · Michaël Zasso (MIT License)',
+    role: 'FAST corner detection, 256-bit ORB descriptor extraction, Hamming matching, and SVD 3D-3D Kabsch RANSAC registration for 360° room loop closure.',
+    url: 'https://github.com/inspirit/jsfeat',
+  },
+  {
+    name: 'Spark 3DGS · Transformers.js · Three.js',
     author: 'World Labs · Hugging Face · Three.js Authors',
-    role: 'Surface-aligned 2D/3D Gaussian Splatting WebGL renderer, browser ONNX runtime execution, and standard .SPLAT / .PLY / .OBJ / .JSON export.',
+    role: 'Surface-aligned 3D Gaussian Splatting WebGL renderer, browser ONNX runtime execution, and standard .SPLAT / .PLY / .OBJ / .JSON export.',
     url: 'https://github.com/sparkjsdev/spark',
   },
 ];
@@ -92,9 +98,10 @@ export function AboutModal({ open, onClose }: AboutModalProps) {
           </p>
           <p className="text-slate-400">
             Rather than relying on uncalibrated single-frame clouds, each frame is paired strictly by
-            timestamp with Depth Anything V2 disparity, fitted into a unified metric scale, aligned
-            via MUSt3R-style 6-DoF Point-to-Plane ICP, filtered with COLMAP/AliceVision
-            multi-view consistency checks, and rendered as oriented 2D Gaussian surfels in Spark.
+            timestamp with Depth Anything V2 disparity, tracked with JSFeat 256-bit ORB descriptors
+            + ml-matrix SVD Kabsch RANSAC loop closure, aligned via MUSt3R-style 6-DoF Point-to-Plane
+            ICP, filtered with COLMAP/AliceVision multi-view consistency checks, and rendered as
+            oriented Gaussian surfels in Spark.
           </p>
         </div>
 

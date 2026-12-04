@@ -57,7 +57,8 @@ export class SpatialVisionEngine {
 
   private frameSeq = 0;
   private snapshotRing: FrameSnapshot[] = [];
-  private readonly maxSnapshots = 12;
+  private pinnedNeuralSnapshots = new Map<number, FrameSnapshot>();
+  private readonly maxSnapshots = 48;
 
   private hasPrevFrame = false;
   private pose: CameraPose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
@@ -66,8 +67,10 @@ export class SpatialVisionEngine {
 
   private offscreenCanvas: HTMLCanvasElement;
   private offscreenCtx: CanvasRenderingContext2D;
+  private inferCanvas: HTMLCanvasElement;
+  private inferCtx: CanvasRenderingContext2D;
 
-  constructor(width = 192, height = 144) {
+  constructor(width = 320, height = 240) {
     this.width = width;
     this.height = height;
     this.intrinsics = createCameraIntrinsics(width, height, 56);
@@ -109,6 +112,14 @@ export class SpatialVisionEngine {
       throw new Error('Could not initialize 2D analysis context');
     }
     this.offscreenCtx = ctx;
+    this.inferCanvas = document.createElement('canvas');
+    this.inferCanvas.width = 224;
+    this.inferCanvas.height = 168;
+    const iCtx = this.inferCanvas.getContext('2d', { willReadFrequently: true });
+    if (!iCtx) {
+      throw new Error('Could not initialize inference resize context');
+    }
+    this.inferCtx = iCtx;
     this.parallaxDepth.fill(0.45);
   }
 
@@ -116,6 +127,7 @@ export class SpatialVisionEngine {
     this.hasPrevFrame = false;
     this.hasNeuralDepth = false;
     this.snapshotRing = [];
+    this.pinnedNeuralSnapshots.clear();
     this.pose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
     this.poseBias = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
     this.lastKeyframePose = { ...this.pose };
@@ -124,28 +136,37 @@ export class SpatialVisionEngine {
   }
 
   /**
-   * Applies ONLY the ICP residual delta (corrected - snapshotPose) to the current live pose,
+   * Applies ONLY the ICP/ORB residual delta (corrected - snapshotPose) to the current live pose,
    * preventing async worker latency from pulling live orientation backwards in time.
    */
-  applyAlignedPoseCorrection(snapshotPose: CameraPose, corrected: CameraPose): void {
-    const dx = Math.max(-0.15, Math.min(0.15, corrected.x - snapshotPose.x));
-    const dy = Math.max(-0.15, Math.min(0.15, corrected.y - snapshotPose.y));
-    const dz = Math.max(-0.15, Math.min(0.15, corrected.z - snapshotPose.z));
-    const dYaw = Math.max(-0.12, Math.min(0.12, corrected.yaw - snapshotPose.yaw));
-    const dPitch = Math.max(-0.12, Math.min(0.12, corrected.pitch - snapshotPose.pitch));
-    const dRoll = Math.max(-0.08, Math.min(0.08, corrected.roll - snapshotPose.roll));
+  applyAlignedPoseCorrection(
+    snapshotPose: CameraPose,
+    corrected: CameraPose,
+    gyroUsed = false
+  ): void {
+    const dx = Math.max(-0.45, Math.min(0.45, corrected.x - snapshotPose.x));
+    const dy = Math.max(-0.35, Math.min(0.35, corrected.y - snapshotPose.y));
+    const dz = Math.max(-0.45, Math.min(0.45, corrected.z - snapshotPose.z));
+    let rawDYaw = corrected.yaw - snapshotPose.yaw;
+    while (rawDYaw > Math.PI) rawDYaw -= Math.PI * 2;
+    while (rawDYaw < -Math.PI) rawDYaw += Math.PI * 2;
+    const dYaw = Math.max(-0.65, Math.min(0.65, rawDYaw));
+    const dPitch = Math.max(-0.35, Math.min(0.35, corrected.pitch - snapshotPose.pitch));
+    const dRoll = Math.max(-0.2, Math.min(0.2, corrected.roll - snapshotPose.roll));
 
-    this.pose.x += dx * 0.45;
-    this.pose.y += dy * 0.45;
-    this.pose.z += dz * 0.45;
-    this.pose.yaw += dYaw * 0.45;
-    this.pose.pitch = Math.max(-1.1, Math.min(1.1, this.pose.pitch + dPitch * 0.45));
-    this.pose.roll = Math.max(-0.55, Math.min(0.55, this.pose.roll + dRoll * 0.45));
+    this.pose.x += dx * 0.75;
+    this.pose.y += dy * 0.75;
+    this.pose.z += dz * 0.75;
+    this.pose.yaw += dYaw * 0.8;
+    this.pose.pitch = Math.max(-1.1, Math.min(1.1, this.pose.pitch + dPitch * 0.72));
+    this.pose.roll = Math.max(-0.55, Math.min(0.55, this.pose.roll + dRoll * 0.6));
 
-    // Also persist small rotational bias so mobile gyro doesn't overwrite ICP correction
-    this.poseBias.yaw = Math.max(-0.25, Math.min(0.25, this.poseBias.yaw + dYaw * 0.35));
-    this.poseBias.pitch = Math.max(-0.25, Math.min(0.25, this.poseBias.pitch + dPitch * 0.35));
-    this.poseBias.roll = Math.max(-0.15, Math.min(0.15, this.poseBias.roll + dRoll * 0.35));
+    if (gyroUsed) {
+      // Persist rotational bias only when hardware gyro supplies absolute angles
+      this.poseBias.yaw = Math.max(-0.65, Math.min(0.65, this.poseBias.yaw + dYaw * 0.5));
+      this.poseBias.pitch = Math.max(-0.35, Math.min(0.35, this.poseBias.pitch + dPitch * 0.4));
+      this.poseBias.roll = Math.max(-0.2, Math.min(0.2, this.poseBias.roll + dRoll * 0.35));
+    }
   }
 
   markKeyframeCaptured(poseOverride?: CameraPose): void {
@@ -204,7 +225,11 @@ export class SpatialVisionEngine {
       if (v > maxD) maxD = v;
     }
 
-    const snapshot = this.snapshotRing.find((s) => s.frameId === frameId) ?? null;
+    const snapshot =
+      this.pinnedNeuralSnapshots.get(frameId) ??
+      this.snapshotRing.find((s) => s.frameId === frameId) ??
+      null;
+    this.pinnedNeuralSnapshots.delete(frameId);
 
     this.neuralDisparity.set(resampled);
     this.neuralDisparityMin = Number.isFinite(minD) ? minD : 0;
@@ -220,7 +245,7 @@ export class SpatialVisionEngine {
     return { snapshot, disparity: resampled };
   }
 
-  prepareInferenceFrame(outW = 252, outH = 196): {
+  prepareInferenceFrame(outW = 224, outH = 168): {
     frameId: number;
     rgbaBuffer: ArrayBuffer;
     width: number;
@@ -229,14 +254,20 @@ export class SpatialVisionEngine {
     const latest = this.snapshotRing[this.snapshotRing.length - 1];
     if (!latest) return null;
 
-    // Upsample cleanly onto ViT patch-14 compatible grid (e.g. 252x196)
-    const tmpCanvas = document.createElement('canvas');
-    tmpCanvas.width = outW;
-    tmpCanvas.height = outH;
-    const tCtx = tmpCanvas.getContext('2d');
-    if (!tCtx) return null;
-    tCtx.drawImage(this.offscreenCanvas, 0, 0, outW, outH);
-    const scaled = tCtx.getImageData(0, 0, outW, outH).data;
+    // Pin dispatched snapshot so high inference latency never loses its pose/RGBA match
+    this.pinnedNeuralSnapshots.set(latest.frameId, latest);
+    if (this.pinnedNeuralSnapshots.size > 16) {
+      const oldestKey = this.pinnedNeuralSnapshots.keys().next().value;
+      if (oldestKey !== undefined) this.pinnedNeuralSnapshots.delete(oldestKey);
+    }
+
+    // Resample cleanly onto exact 4:3 ViT patch-14 compatible grid (224x168 = 16x12 patches)
+    if (this.inferCanvas.width !== outW || this.inferCanvas.height !== outH) {
+      this.inferCanvas.width = outW;
+      this.inferCanvas.height = outH;
+    }
+    this.inferCtx.drawImage(this.offscreenCanvas, 0, 0, outW, outH);
+    const scaled = this.inferCtx.getImageData(0, 0, outW, outH).data;
     const copy = new Uint8ClampedArray(scaled);
 
     return {
@@ -339,6 +370,11 @@ export class SpatialVisionEngine {
     let avgConfidence = 0;
 
     if (this.hasPrevFrame) {
+      // Whole-frame coarse pan prior handles fast sweeps and smooth painted walls seamlessly
+      const coarsePan = this.estimateGlobalPanShift(this.halfPrevLuma, this.halfCurrLuma, hw, hh);
+      const initCoarseDx = coarsePan.confidence > 0.35 ? coarsePan.dx : 0;
+      const initCoarseDy = coarsePan.confidence > 0.35 ? coarsePan.dy : 0;
+
       const gridCols = 14;
       const gridRows = 10;
       const cellW = Math.floor((w - 16) / gridCols);
@@ -353,7 +389,7 @@ export class SpatialVisionEngine {
 
           let bestX = startX + (cellW >> 1);
           let bestY = startY + (cellH >> 1);
-          let bestScore = 0.00065;
+          let bestScore = 0.00008;
 
           for (let py = startY; py < startY + cellH; py += 2) {
             for (let px = startX; px < startX + cellW; px += 2) {
@@ -369,14 +405,14 @@ export class SpatialVisionEngine {
             }
           }
 
-          if (bestScore <= 0.00072) continue;
+          if (bestScore <= 0.00009) continue;
 
           const hx = bestX >> 1;
           const hy = bestY >> 1;
-          let vx = 0;
-          let vy = 0;
+          let vx = initCoarseDx * 2;
+          let vy = initCoarseDy * 2;
 
-          if (hx > 3 && hx < hw - 4 && hy > 3 && hy < hh - 4) {
+          if (hx > 4 && hx < hw - 5 && hy > 4 && hy < hh - 5) {
             const coarse = this.solveLucasKanade(
               this.halfPrevLuma,
               this.halfCurrLuma,
@@ -384,11 +420,13 @@ export class SpatialVisionEngine {
               hx,
               hy,
               3,
-              0,
-              0
+              initCoarseDx,
+              initCoarseDy
             );
-            vx = coarse.dx * 2;
-            vy = coarse.dy * 2;
+            if (coarse.valid) {
+              vx = coarse.dx * 2;
+              vy = coarse.dy * 2;
+            }
           }
 
           const fine = this.solveLucasKanade(
@@ -403,10 +441,10 @@ export class SpatialVisionEngine {
           );
 
           if (fine.valid) {
-            const totalDx = vx + fine.dx;
-            const totalDy = vy + fine.dy;
+            const totalDx = fine.dx;
+            const totalDy = fine.dy;
             const mag = Math.hypot(totalDx, totalDy);
-            if (mag < 14) {
+            if (mag < 28) {
               flowSamples.push({
                 x: bestX,
                 y: bestY,
@@ -419,93 +457,69 @@ export class SpatialVisionEngine {
         }
       }
 
-      if (flowSamples.length >= 10) {
-        const dxs = flowSamples.map((s) => s.dx).sort((a, b) => a - b);
-        const dys = flowSamples.map((s) => s.dy).sort((a, b) => a - b);
-        const mid = Math.floor(flowSamples.length / 2);
-        const rawMedianDx = dxs[mid];
-        const rawMedianDy = dys[mid];
+      if (flowSamples.length >= 4 || coarsePan.confidence > 0.45) {
+        let medianDx = initCoarseDx * 2;
+        let medianDy = initCoarseDy * 2;
+        avgConfidence = coarsePan.confidence * 0.65;
 
-        // MAD-trimmed average (much smoother than raw median, immune to moving hands)
-        const devX = flowSamples.map((s) => Math.abs(s.dx - rawMedianDx)).sort((a, b) => a - b);
-        const devY = flowSamples.map((s) => Math.abs(s.dy - rawMedianDy)).sort((a, b) => a - b);
-        const madX = Math.max(0.35, devX[mid] * 1.9);
-        const madY = Math.max(0.35, devY[mid] * 1.9);
+        if (flowSamples.length >= 4) {
+          const dxs = flowSamples.map((s) => s.dx).sort((a, b) => a - b);
+          const dys = flowSamples.map((s) => s.dy).sort((a, b) => a - b);
+          const mid = Math.floor(flowSamples.length / 2);
+          const rawMedianDx = dxs[mid];
+          const rawMedianDy = dys[mid];
 
-        let sumDx = 0;
-        let sumDy = 0;
-        let inlierWeight = 0;
-        for (let i = 0; i < flowSamples.length; i++) {
-          const s = flowSamples[i];
-          if (Math.abs(s.dx - rawMedianDx) <= madX && Math.abs(s.dy - rawMedianDy) <= madY) {
-            sumDx += s.dx * s.conf;
-            sumDy += s.dy * s.conf;
-            inlierWeight += s.conf;
-          }
-        }
-        const medianDx = inlierWeight > 0 ? sumDx / inlierWeight : rawMedianDx;
-        const medianDy = inlierWeight > 0 ? sumDy / inlierWeight : rawMedianDy;
+          // MAD-trimmed average (immune to moving foreground objects without under-estimating slow pans)
+          const devX = flowSamples.map((s) => Math.abs(s.dx - rawMedianDx)).sort((a, b) => a - b);
+          const devY = flowSamples.map((s) => Math.abs(s.dy - rawMedianDy)).sort((a, b) => a - b);
+          const madX = Math.max(0.35, devX[mid] * 1.9);
+          const madY = Math.max(0.35, devY[mid] * 1.9);
 
-        // Forward/backward divergence around principal point
-        let divSum = 0;
-        let divWeight = 0;
-        const cx = this.intrinsics.cx;
-        const cy = this.intrinsics.cy;
-        for (let i = 0; i < flowSamples.length; i++) {
-          const s = flowSamples[i];
-          const rx = s.x - cx;
-          const ry = s.y - cy;
-          const r2 = rx * rx + ry * ry;
-          if (r2 > 225) {
-            const proj = ((s.dx - medianDx) * rx + (s.dy - medianDy) * ry) / r2;
-            if (Math.abs(proj) < 0.08) {
-              divSum += proj;
-              divWeight += 1;
+          let sumDx = 0;
+          let sumDy = 0;
+          let inlierWeight = 0;
+          for (let i = 0; i < flowSamples.length; i++) {
+            const s = flowSamples[i];
+            if (Math.abs(s.dx - rawMedianDx) <= madX && Math.abs(s.dy - rawMedianDy) <= madY) {
+              sumDx += s.dx * s.conf;
+              sumDy += s.dy * s.conf;
+              inlierWeight += s.conf;
             }
           }
+          medianDx = inlierWeight > 0 ? sumDx / inlierWeight : rawMedianDx;
+          medianDy = inlierWeight > 0 ? sumDy / inlierWeight : rawMedianDy;
+
+          let confSum = 0;
+          for (let i = 0; i < flowSamples.length; i++) {
+            confSum += flowSamples[i].conf;
+          }
+          avgConfidence = Math.max(avgConfidence, confSum / flowSamples.length);
         }
-        const divergence = divWeight > 6 ? divSum / divWeight : 0;
 
         const motionMag = Math.hypot(medianDx, medianDy);
         motionVelocity = motionMag;
         parallaxEnergy = Math.min(1, motionMag / 4.5);
-
-        let confSum = 0;
-        for (let i = 0; i < flowSamples.length; i++) {
-          confSum += flowSamples[i].conf;
-        }
-        avgConfidence = confSum / flowSamples.length;
 
         const useGyroPose = Boolean(gyro?.available && config.isScanningSpace);
         if (useGyroPose && gyro) {
           this.pose.yaw = gyro.yaw + this.poseBias.yaw;
           this.pose.pitch = Math.max(-1.15, Math.min(1.15, gyro.pitch + this.poseBias.pitch));
           this.pose.roll = Math.max(-0.6, Math.min(0.6, gyro.roll + this.poseBias.roll));
-          if (config.scan360Type === 'room') {
+          if (config.scan360Type !== 'object') {
             this.pose.x = 0;
             this.pose.y = 0;
             this.pose.z = 0;
-          } else if (config.scan360Type === 'object') {
+          } else {
             const r = config.objectRadius;
             const theta = this.pose.yaw;
             this.pose.x = Math.sin(theta) * r;
             this.pose.z = -r + Math.cos(theta) * r;
             this.pose.y = -Math.sin(this.pose.pitch) * r * 0.35;
-          } else if (Math.abs(divergence) > 0.008 && motionMag < 2.2) {
-            const stepForward = Math.max(-0.04, Math.min(0.04, divergence * 0.85));
-            const cosY = Math.cos(this.pose.yaw);
-            const sinY = Math.sin(this.pose.yaw);
-            this.pose.x -= sinY * stepForward;
-            this.pose.z += cosY * stepForward;
           }
-        } else if (
-          config.isScanningSpace &&
-          flowSamples.length >= 7 &&
-          avgConfidence > 0.16
-        ) {
-          // Exact pinhole rotation kinematics matched to intrinsics.fx / fy
-          const effDx = Math.abs(medianDx) > 0.45 ? medianDx - Math.sign(medianDx) * 0.45 : 0;
-          const effDy = Math.abs(medianDy) > 0.45 ? medianDy - Math.sign(medianDy) * 0.45 : 0;
+        } else if (config.isScanningSpace && avgConfidence > 0.08) {
+          // Exact pinhole rotation kinematics without stripping slow-pan subpixel displacement
+          const effDx = motionMag > 0.06 ? medianDx : 0;
+          const effDy = motionMag > 0.06 ? medianDy : 0;
 
           const yawDelta = Math.atan2(effDx, this.intrinsics.fx);
           const pitchDelta = Math.atan2(effDy, this.intrinsics.fy);
@@ -513,23 +527,16 @@ export class SpatialVisionEngine {
           this.pose.yaw += yawDelta;
           this.pose.pitch = Math.max(-0.85, Math.min(0.85, this.pose.pitch + pitchDelta));
 
-          if (config.scan360Type === 'room') {
+          if (config.scan360Type !== 'object') {
             this.pose.x = 0;
             this.pose.y = 0;
             this.pose.z = 0;
-          } else if (config.scan360Type === 'object') {
+          } else {
             const r = config.objectRadius;
             const theta = this.pose.yaw;
             this.pose.x = Math.sin(theta) * r;
             this.pose.z = -r + Math.cos(theta) * r;
             this.pose.y = -Math.sin(this.pose.pitch) * r * 0.35;
-          } else if (Math.abs(divergence) > 0.008 && motionMag < 2.0) {
-            const stepForward = Math.max(-0.035, Math.min(0.035, divergence * 0.8));
-            const cosY = Math.cos(this.pose.yaw);
-            const sinY = Math.sin(this.pose.yaw);
-            this.pose.x -= sinY * stepForward;
-            this.pose.z += cosY * stepForward;
-            this.pose.y *= 0.95;
           }
         }
 
@@ -723,7 +730,7 @@ export class SpatialVisionEngine {
       parallaxEnergy,
       motionVelocity,
       avgConfidence,
-      keyframeRecommended: config.scan360Type !== 'none' ? poseDelta > 0.2 : poseDelta > 0.18,
+      keyframeRecommended: config.scan360Type !== 'none' ? poseDelta > 0.14 : poseDelta > 0.15,
       isNeuralSynced: neuralFresh,
     };
   }
@@ -916,6 +923,98 @@ export class SpatialVisionEngine {
     }
   }
 
+  private sampleBilinear(arr: Float32Array, stride: number, h: number, x: number, y: number): number {
+    const cx = Math.max(0, Math.min(stride - 1.001, x));
+    const cy = Math.max(0, Math.min(h - 1.001, y));
+    const x0 = Math.floor(cx);
+    const y0 = Math.floor(cy);
+    const fx = cx - x0;
+    const fy = cy - y0;
+    const idx = y0 * stride + x0;
+    const a = arr[idx];
+    const b = arr[idx + 1];
+    const c = arr[idx + stride];
+    const d = arr[idx + stride + 1];
+    return a + (b - a) * fx + (c + (d - c) * fx - (a + (b - a) * fx)) * fy;
+  }
+
+  /**
+   * Whole-frame 1D gradient-invariant cross-correlation on half-resolution image
+   * so panning across smooth painted walls keeps tracking without stalling on Wall 1.
+   */
+  private estimateGlobalPanShift(
+    prev: Float32Array,
+    curr: Float32Array,
+    w: number,
+    h: number
+  ): { dx: number; dy: number; confidence: number } {
+    const maxShiftX = 14;
+    const maxShiftY = 7;
+    const marginX = maxShiftX + 2;
+    const marginY = maxShiftY + 2;
+
+    let bestDx = 0;
+    let bestDy = 0;
+    let bestSad = Infinity;
+    let zeroSad = 0;
+
+    // Coarse 2px step search over ±14 half-px (±28 full-px = ~14°/frame!)
+    for (let dy = -maxShiftY; dy <= maxShiftY; dy += 2) {
+      for (let dx = -maxShiftX; dx <= maxShiftX; dx += 2) {
+        let sad = 0;
+        let samples = 0;
+        for (let y = marginY; y < h - marginY; y += 4) {
+          const rowP = y * w;
+          const rowC = (y + dy) * w + dx;
+          for (let x = marginX; x < w - marginX; x += 4) {
+            sad += Math.abs(curr[rowC + x] - prev[rowP + x]);
+            samples++;
+          }
+        }
+        const meanSad = sad / Math.max(1, samples);
+        if (dx === 0 && dy === 0) zeroSad = meanSad;
+        if (meanSad < bestSad) {
+          bestSad = meanSad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    // Refine 1px around coarse minimum
+    const cx = bestDx;
+    const cy = bestDy;
+    for (let dy = cy - 1; dy <= cy + 1; dy++) {
+      for (let dx = cx - 1; dx <= cx + 1; dx++) {
+        let sad = 0;
+        let samples = 0;
+        for (let y = marginY; y < h - marginY; y += 3) {
+          const rowP = y * w;
+          const rowC = (y + dy) * w + dx;
+          for (let x = marginX; x < w - marginX; x += 3) {
+            sad += Math.abs(curr[rowC + x] - prev[rowP + x]);
+            samples++;
+          }
+        }
+        const meanSad = sad / Math.max(1, samples);
+        if (meanSad < bestSad) {
+          bestSad = meanSad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    const improvement = Math.max(0, zeroSad - bestSad);
+    const confidence =
+      bestDx === 0 && bestDy === 0
+        ? bestSad < 0.08
+          ? 0.5
+          : 0.1
+        : Math.min(1, improvement / Math.max(0.012, bestSad * 0.9));
+    return { dx: bestDx, dy: bestDy, confidence };
+  }
+
   private solveLucasKanade(
     prev: Float32Array,
     curr: Float32Array,
@@ -926,61 +1025,83 @@ export class SpatialVisionEngine {
     initVx: number,
     initVy: number
   ): { dx: number; dy: number; confidence: number; valid: boolean } {
+    const h = curr.length / stride;
+    if (
+      cx - radius - 1 < 0 ||
+      cx + radius + 1 >= stride ||
+      cy - radius - 1 < 0 ||
+      cy + radius + 1 >= h
+    ) {
+      return { dx: initVx, dy: initVy, confidence: 0, valid: false };
+    }
+
     let sxx = 0;
     let syy = 0;
     let sxy = 0;
-    let sxt = 0;
-    let syt = 0;
-
-    const h = curr.length / stride;
-    const tx = Math.round(cx + initVx);
-    const ty = Math.round(cy + initVy);
-
-    if (
-      tx - radius - 1 < 0 ||
-      tx + radius + 1 >= stride ||
-      ty - radius - 1 < 0 ||
-      ty + radius + 1 >= h
-    ) {
-      return { dx: 0, dy: 0, confidence: 0, valid: false };
-    }
-
     for (let oy = -radius; oy <= radius; oy++) {
       const py = cy + oy;
-      const qy = ty + oy;
       for (let ox = -radius; ox <= radius; ox++) {
         const px = cx + ox;
-        const qx = tx + ox;
         const pIdx = py * stride + px;
-        const qIdx = qy * stride + qx;
-
         const ix = 0.5 * (prev[pIdx + 1] - prev[pIdx - 1]);
         const iy = 0.5 * (prev[pIdx + stride] - prev[pIdx - stride]);
-        const it = curr[qIdx] - prev[pIdx];
-
         sxx += ix * ix;
         syy += iy * iy;
         sxy += ix * iy;
-        sxt += ix * it;
-        syt += iy * it;
       }
     }
 
     const det = sxx * syy - sxy * sxy;
-    if (det < 1e-5) {
-      return { dx: 0, dy: 0, confidence: 0, valid: false };
+    if (det < 2e-6) {
+      return { dx: initVx, dy: initVy, confidence: 0, valid: false };
     }
 
-    const dx = (-syy * sxt + sxy * syt) / det;
-    const dy = (sxy * sxt - sxx * syt) / det;
+    let vx = initVx;
+    let vy = initVy;
 
-    if (!Number.isFinite(dx) || !Number.isFinite(dy) || Math.abs(dx) > 4 || Math.abs(dy) > 4) {
-      return { dx: 0, dy: 0, confidence: 0, valid: false };
+    // 3 Gauss-Newton warping iterations prevent 30% motion attenuation on turns > 1.5px/frame
+    for (let iter = 0; iter < 3; iter++) {
+      const tx = cx + vx;
+      const ty = cy + vy;
+      if (tx - radius < 1 || tx + radius >= stride - 1 || ty - radius < 1 || ty + radius >= h - 1) {
+        return { dx: initVx, dy: initVy, confidence: 0, valid: false };
+      }
+
+      let sxt = 0;
+      let syt = 0;
+      for (let oy = -radius; oy <= radius; oy++) {
+        const py = cy + oy;
+        const qy = ty + oy;
+        for (let ox = -radius; ox <= radius; ox++) {
+          const px = cx + ox;
+          const qx = tx + ox;
+          const pIdx = py * stride + px;
+          const ix = 0.5 * (prev[pIdx + 1] - prev[pIdx - 1]);
+          const iy = 0.5 * (prev[pIdx + stride] - prev[pIdx - stride]);
+          const currVal = this.sampleBilinear(curr, stride, h, qx, qy);
+          const it = currVal - prev[pIdx];
+          sxt += ix * it;
+          syt += iy * it;
+        }
+      }
+
+      const stepDx = (-syy * sxt + sxy * syt) / det;
+      const stepDy = (sxy * sxt - sxx * syt) / det;
+      if (!Number.isFinite(stepDx) || !Number.isFinite(stepDy)) {
+        return { dx: initVx, dy: initVy, confidence: 0, valid: false };
+      }
+      vx += Math.max(-3.5, Math.min(3.5, stepDx));
+      vy += Math.max(-3.5, Math.min(3.5, stepDy));
+      if (Math.abs(stepDx) < 0.03 && Math.abs(stepDy) < 0.03) break;
+    }
+
+    if (Math.hypot(vx - initVx, vy - initVy) > 7.5) {
+      return { dx: initVx, dy: initVy, confidence: 0, valid: false };
     }
 
     const trace = sxx + syy;
     const confidence = Math.min(1, Math.sqrt(det) / Math.max(1e-4, trace * 0.5));
-    return { dx, dy, confidence, valid: true };
+    return { dx: vx, dy: vy, confidence, valid: true };
   }
 
   private bilateralPassHorizontal(w: number, h: number): void {

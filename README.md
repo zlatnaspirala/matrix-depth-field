@@ -36,7 +36,7 @@ Single-frame monocular depth models output **affine-invariant relative disparity
   Webcam / Mobile Feed (30 Hz)
          │
          ├──► [1. SpatialVisionEngine] Pinhole LK Optical Flow + Mobile Gyroscope
-         │           │                 + 12-Slot Temporal FrameSnapshot Ring Buffer
+         │           │                 + 48-Slot Temporal FrameSnapshot Ring Buffer
          │           ▼
          └──► [2. Depth Anything V2 Worker (252×196 ViT-14 grid)]
                      │  (Returns raw un-stretched disparity + exact frameId)
@@ -44,17 +44,17 @@ Single-frame monocular depth models output **affine-invariant relative disparity
               [3. Temporal Sync & Affine Scale-Shift Alignment]
                      │  Solves 1/Z = a·D + b via Huber IRLS against existing 3D map
                      ▼
-              [4. COLMAP / AliceVision Geometric Filtering]
+              [4. MIT JSFeat ORB + ml-matrix SVD Kabsch RANSAC]
+                     │  Matches 256-bit ORB descriptors across keyframes for 360° loop closure
+                     ▼
+              [5. COLMAP / AliceVision Geometric Filtering]
                      │  Computes metric Z, analytical normals, perspective surfel radius,
                      │  & drops silhouette flying pixels (|ΔZ|/Z) + grazing angles
                      ▼
-              [5. MUSt3R-Inspired 6-DoF Point-to-Plane ICP]
-                     │  Aligns camera pose [R|t] to SpatialCubeGrid (O(1) 3×3×3 lookup)
+              [6. MUSt3R-Inspired 6-DoF Point-to-Plane ICP & Contour Fit]
+                     │  Aligns camera pose [R|t] to SpatialCubeGrid & 3D Contour Memory
                      ▼
-              [6. Volumetric Surfel Fusion & Bilateral Normal Smoothing]
-                     │  Averages multi-view surfels & smooths flat surface normals
-                     ▼
-              [7. Spark 2DGS Renderer & Multi-Format Export]
+              [7. Volumetric Surfel Fusion & Spark Gaussian Splatting]
                         (.SPLAT / .PLY / .OBJ / .JSON)
 ```
 
@@ -117,6 +117,7 @@ Single-frame monocular depth models output **affine-invariant relative disparity
 │   │   └── neuralDepth.worker.ts  # Depth Anything V2 (WebGPU fp16 / WASM q8) worker
 │   ├── vision/
 │   │   ├── multiViewAligner.ts    # Affine scale-shift alignment, ICP & geometric filtering
+│   │   ├── orbFeatureMatcher.ts   # MIT jsfeat ORB + ml-matrix SVD Kabsch RANSAC loop closure
 │   │   ├── spatialVisionEngine.ts # Optical flow, pinhole kinematics & snapshot ring buffer
 │   │   ├── spatialCubeGrid.ts     # Persistent surfel volumetric map & normal smoothing
 │   │   ├── spatialExporters.ts    # Binary .SPLAT, .PLY & .OBJ exporters
@@ -175,6 +176,8 @@ npm run build
 | **MUSt3R** | NAVER LABS Europe | Multi-view global coordinate unification principles, Point-to-Plane ICP 6-DoF alignment, and keyframe memory design | [GitHub](https://github.com/naver/must3r) |
 | **COLMAP** | Johannes L. Schönberger (ETH Zurich) | Incremental SfM pinhole kinematics, outlier filtering, multi-view depth-edge & grazing-angle culling (BSD-3-Clause) | [GitHub](https://github.com/colmap/colmap) |
 | **AliceVision / Meshroom** | AliceVision Association | Multi-view geometric consistency scoring, bilateral normal refinement, and surface meshing philosophy (MPL-2.0) | [Website](https://alicevision.org/) |
+| **JSFeat (`jsfeat`)** | Eugene Zatepyakin | MIT-licensed FAST corner detector & rotated 256-bit ORB descriptor extraction for frame-to-frame & loop-closure tracking | [GitHub](https://github.com/inspirit/jsfeat) |
+| **ml-matrix** | Michaël Zasso (`mljs`) | MIT-licensed Singular Value Decomposition (SVD) powering 3D-3D Kabsch RANSAC rigid pose registration | [GitHub](https://github.com/mljs/matrix) |
 | **Spark (`@sparkjsdev/spark`)** | World Labs | Real-time WebGL2 **2D/3D Gaussian Splatting** renderer (`SparkRenderer`, `PackedSplats`, `SplatMesh`) with radial depth sorting | [GitHub](https://github.com/sparkjsdev/spark) |
 | **Transformers.js (`@huggingface/transformers`)** | Hugging Face | Client-side ONNX Runtime Web execution supporting WebGPU (`fp16`) and WebAssembly (`q8`) directly inside browser Web Workers | [GitHub](https://github.com/huggingface/transformers.js) |
 | **Three.js** | Three.js Authors | WebGL2 spatial viewport, OrbitControls, studio lighting/PMREM environment, instanced cubes, and raycasting | [Website](https://threejs.org/) |

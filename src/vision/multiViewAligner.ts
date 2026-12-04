@@ -165,10 +165,10 @@ export class MultiViewAligner {
   private contourMemory = new Map<string, ContourAnchor>();
 
   // Scratch sparse Z-buffer projected from existing 3D cube map
-  private mapInvZBuffer = new Float32Array(192 * 144);
-  private mapColorR = new Float32Array(192 * 144);
-  private mapColorG = new Float32Array(192 * 144);
-  private mapColorB = new Float32Array(192 * 144);
+  private mapInvZBuffer = new Float32Array(320 * 240);
+  private mapColorR = new Float32Array(320 * 240);
+  private mapColorG = new Float32Array(320 * 240);
+  private mapColorB = new Float32Array(320 * 240);
   private mapBufferCount = 0;
 
   reset(): void {
@@ -305,7 +305,8 @@ export class MultiViewAligner {
     minFitRatio: number,
     requireContourFit: boolean,
     lockTranslation: boolean,
-    commitIfAccepted = true
+    commitIfAccepted = true,
+    orbLocked = false
   ): ContourFitResult {
     // Collect camera-space structural edge points using NMS-safe block sampling
     const candidates: { lx: number; ly: number; lz: number; edgeType: 1 | 2 }[] = [];
@@ -377,8 +378,38 @@ export class MultiViewAligner {
       };
     }
 
-    // 3-iteration damped 6-DoF Contour-to-Contour Edge ICP refinement
+    // Coarse +/-17 deg yaw hypothesis sweep if ORB didn't lock, rescuing fast pans across corners
     const alignedPose: CameraPose = { ...initialPose };
+    if (!orbLocked && stride > 0) {
+      const yawOffsets = [0, -0.1, 0.1, -0.2, 0.2, -0.3, 0.3];
+      let bestYaw = initialPose.yaw;
+      let bestScore = -1e9;
+      for (let yi = 0; yi < yawOffsets.length; yi++) {
+        const testPose: CameraPose = { ...initialPose, yaw: initialPose.yaw + yawOffsets[yi] };
+        poseToMatrix(testPose, _mat4);
+        const tm = _mat4.elements;
+        let strict = 0;
+        let near = 0;
+        for (let i = 0; i < candidates.length; i += stride * 2) {
+          const c = candidates[i];
+          const wx = tm[0] * c.lx + tm[4] * c.ly + tm[8] * c.lz + tm[12];
+          const wy = tm[1] * c.lx + tm[5] * c.ly + tm[9] * c.lz + tm[13];
+          const wz = tm[2] * c.lx + tm[6] * c.ly + tm[10] * c.lz + tm[14];
+          const nearest = this.findNearestContourAnchor(wx, wy, wz, 0.6);
+          if (!nearest) continue;
+          if (nearest.dist <= 0.34) strict++;
+          else near++;
+        }
+        const score = strict * 2.0 - near * 0.45 - (yi === 0 ? 0 : 0.4);
+        if (score > bestScore) {
+          bestScore = score;
+          bestYaw = testPose.yaw;
+        }
+      }
+      alignedPose.yaw = bestYaw;
+    }
+
+    // 3-iteration damped 6-DoF Contour-to-Contour Edge ICP refinement
     const A = new Float64Array(36);
     const b = new Float64Array(6);
     const delta = new Float64Array(6);
@@ -396,7 +427,7 @@ export class MultiViewAligner {
         const wy = m[1] * c.lx + m[5] * c.ly + m[9] * c.lz + m[13];
         const wz = m[2] * c.lx + m[6] * c.ly + m[10] * c.lz + m[14];
 
-        const nearest = this.findNearestContourAnchor(wx, wy, wz, 0.34);
+        const nearest = this.findNearestContourAnchor(wx, wy, wz, 0.62);
         if (!nearest) continue;
 
         const qx = nearest.anchor.x;
@@ -409,7 +440,7 @@ export class MultiViewAligner {
 
         // Corner junctions (edgeType === 2) get stronger lock weight than straight edge segments
         const w = (c.edgeType === 2 || nearest.anchor.edgeType === 2 ? 1.85 : 1.0) /
-          (0.05 + nearest.dist);
+          (0.06 + nearest.dist);
 
         // Point-to-Point linearized residual on all 3 axes for edges & corners:
         // d(P_w) = dt + dω × (P_w - cam)
@@ -445,7 +476,7 @@ export class MultiViewAligner {
       }
 
       const transReg = lockTranslation ? 1e6 : 52.0;
-      const rotReg = 34.0;
+      const rotReg = 30.0;
       A[0] += transReg;
       A[7] += transReg;
       A[14] += transReg;
@@ -456,16 +487,16 @@ export class MultiViewAligner {
       if (!solveSymmetric6x6(A, b, delta)) break;
       const tNorm = Math.hypot(delta[0], delta[1], delta[2]);
       const rNorm = Math.hypot(delta[3], delta[4], delta[5]);
-      if (tNorm > 0.09 || rNorm > 0.055) break;
+      if (tNorm > 0.12 || rNorm > 0.08) break;
 
       if (!lockTranslation) {
-        alignedPose.x += delta[0] * 0.45;
-        alignedPose.y += delta[1] * 0.45;
-        alignedPose.z += delta[2] * 0.45;
+        alignedPose.x += delta[0] * 0.5;
+        alignedPose.y += delta[1] * 0.5;
+        alignedPose.z += delta[2] * 0.5;
       }
-      alignedPose.pitch = Math.max(-0.85, Math.min(0.85, alignedPose.pitch + delta[3] * 0.45));
-      alignedPose.yaw += delta[4] * 0.45;
-      alignedPose.roll = Math.max(-0.45, Math.min(0.45, alignedPose.roll + delta[5] * 0.45));
+      alignedPose.pitch = Math.max(-0.85, Math.min(0.85, alignedPose.pitch + delta[3] * 0.5));
+      alignedPose.yaw += delta[4] * 0.5;
+      alignedPose.roll = Math.max(-0.45, Math.min(0.45, alignedPose.roll + delta[5] * 0.5));
     }
 
     // Score final contour fit against saved Contour Memory
@@ -481,25 +512,33 @@ export class MultiViewAligner {
       const wy = fm[1] * c.lx + fm[5] * c.ly + fm[9] * c.lz + fm[13];
       const wz = fm[2] * c.lx + fm[6] * c.ly + fm[10] * c.lz + fm[14];
 
-      const nearest = this.findNearestContourAnchor(wx, wy, wz, 0.48);
+      const nearest = this.findNearestContourAnchor(wx, wy, wz, 0.58);
       if (!nearest) {
         frontierEdges++;
-      } else if (nearest.dist <= 0.2) {
+      } else if (nearest.dist <= 0.36) {
         strictMatches++;
       } else {
         nearMisses++;
       }
     }
 
+    const sampledCount = Math.max(1, Math.ceil(candidates.length / stride));
+    const frontierRatio = frontierEdges / sampledCount;
     const overlapCount = strictMatches + nearMisses;
     let fitRatio = 0;
-    if (overlapCount >= 6) {
+    if (overlapCount >= 10) {
       fitRatio = strictMatches / overlapCount;
+      if (orbLocked && fitRatio >= minFitRatio * 0.55) {
+        fitRatio = Math.max(fitRatio, minFitRatio);
+      } else if (frontierEdges >= 14 && frontierRatio >= 0.35 && strictMatches >= 3) {
+        // Swept into a new wall boundary with matching anchor seam — expand room!
+        fitRatio = Math.max(fitRatio, Math.max(0.68, minFitRatio));
+      }
     } else if (strictMatches >= 3) {
-      fitRatio = 0.85;
-    } else if (frontierEdges >= 10 && overlapCount === 0) {
-      // Swept cleanly into a new wall boundary without ghost overlap
-      fitRatio = 0.65;
+      fitRatio = Math.max(0.78, strictMatches / Math.max(1, overlapCount));
+    } else if (frontierEdges >= 6 || orbLocked) {
+      // Swept cleanly into a new wall boundary without conflicting overlap — expand room!
+      fitRatio = orbLocked ? 0.88 : 0.78;
     }
 
     const fitScore = Math.round(Math.max(0, Math.min(1, fitRatio)) * 100);
@@ -556,9 +595,9 @@ export class MultiViewAligner {
     let scale = invZMed / safeMed;
     let shift = invZMed - scale * dMed;
 
-    // Safeguard extreme quantile ranges so near stays >= 0.55m and far stays <= 6.2m
+    // Safeguard extreme quantile ranges so near stays >= 0.55m and far stays <= 9.2m
     const maxInvZ = 1 / (0.58 / Math.max(0.65, Math.sqrt(depthScale)));
-    const minInvZ = 1 / (6.2 * Math.max(0.65, depthScale));
+    const minInvZ = 1 / (9.2 * Math.max(0.65, depthScale));
     const span = Math.max(1e-3, dHigh - dLow);
     const maxAllowedScale = (maxInvZ - minInvZ) / span;
     if (scale > maxAllowedScale) {
@@ -611,7 +650,7 @@ export class MultiViewAligner {
       if (idx++ % skip !== 0) continue;
       _v1.set(cell.x, cell.y, cell.z).applyMatrix4(_invMat4);
       const zForward = -_v1.z;
-      if (zForward < 0.35 || zForward > 7.2) continue;
+      if (zForward < 0.35 || zForward > 9.5) continue;
 
       const u = Math.round(intrinsics.cx + (_v1.x / zForward) * intrinsics.fx);
       const v = Math.round(intrinsics.cy - (_v1.y / zForward) * intrinsics.fy);
@@ -665,21 +704,34 @@ export class MultiViewAligner {
     }
 
     this.mapBufferCount = obsD.length;
-    if (obsD.length < 36) {
+    if (obsD.length < 60) {
       return { scale: this.globalScale, shift: this.globalShift, matchedPairs: obsD.length };
     }
+
+    // Check disparity spread so flat single-wall frames don't trade slope `a` against wild intercept `b`
+    let sumD = 0;
+    for (let k = 0; k < obsD.length; k++) sumD += obsD[k];
+    const meanD = sumD / obsD.length;
+    let varD = 0;
+    for (let k = 0; k < obsD.length; k++) {
+      const dd = obsD[k] - meanD;
+      varD += dd * dd;
+    }
+    const relStdD = Math.sqrt(varD / obsD.length) / Math.max(0.1, Math.abs(meanD));
 
     let a = this.globalScale;
     let b = this.globalShift;
 
-    // 5 iterations of Huber-weighted IRLS solving invZ = a * D + b
-    const huberDelta = 0.05;
+    // 5 iterations of Huber-weighted Ridge IRLS solving invZ = a * D + b anchored gently to global prior
+    const huberDelta = 0.045;
+    const ridgeA = 18.0;
+    const ridgeB = relStdD < 0.14 ? 95.0 : 28.0;
     for (let iter = 0; iter < 5; iter++) {
-      let sw = 0;
+      let sw = ridgeB;
       let sxd = 0;
-      let sy = 0;
-      let sxx = 0;
-      let sxy = 0;
+      let sy = ridgeB * this.globalShift;
+      let sxx = ridgeA;
+      let sxy = ridgeA * this.globalScale;
 
       for (let k = 0; k < obsD.length; k++) {
         const res = Math.abs(a * obsD[k] + b - obsInvZ[k]);
@@ -695,19 +747,19 @@ export class MultiViewAligner {
       const det = sw * sxx - sxd * sxd;
       if (det < 1e-8) break;
       const nextA = (sw * sxy - sxd * sy) / det;
-      const nextB = (sy - nextA * sxd) / sw;
-      if (nextA > 1e-4 && nextA < this.globalScale * 2.2 && nextA > this.globalScale * 0.45) {
+      const nextB = Math.max(-0.18, Math.min(0.28, (sy - nextA * sxd) / sw));
+      if (nextA > 1e-4 && nextA < this.globalScale * 1.55 && nextA > this.globalScale * 0.65) {
         a = nextA;
         b = nextB;
       }
     }
 
     // Damped global scale/shift update anchored against sudden low-overlap distortion
-    const blendedScale = this.globalScale * 0.5 + a * 0.5;
-    const blendedShift = this.globalShift * 0.5 + b * 0.5;
+    const blendedScale = this.globalScale * 0.72 + a * 0.28;
+    const blendedShift = this.globalShift * 0.72 + b * 0.28;
     if (blendedScale > 1e-4) {
       this.globalScale = blendedScale;
-      this.globalShift = blendedShift;
+      this.globalShift = Math.max(-0.18, Math.min(0.28, blendedShift));
     }
 
     return {
@@ -739,8 +791,8 @@ export class MultiViewAligner {
 
     // 1. Convert full disparity map -> metric depth map Z (in meters)
     for (let i = 0; i < w * h; i++) {
-      const invZ = Math.max(0.135, scale * disparity[i] + shift);
-      outMetricZ[i] = Math.max(0.36, Math.min(7.2, 1 / invZ));
+      const invZ = Math.max(0.105, scale * disparity[i] + shift);
+      outMetricZ[i] = Math.max(0.36, Math.min(9.5, 1 / invZ));
     }
 
     const gridCols = Math.floor(w / step);
@@ -777,7 +829,13 @@ export class MultiViewAligner {
         const zU = outMetricZ[y0 * w + px];
         const zD = outMetricZ[y1 * w + px];
 
-        const relJump = Math.max(Math.abs(zR - zL), Math.abs(zD - zU)) / Math.max(0.35, Z);
+        const invZDiff = Math.max(0.35, Z);
+        const totalSpanJump = Math.max(Math.abs(zR - zL), Math.abs(zD - zU)) / invZDiff;
+        const unilateralJump =
+          Math.max(
+            Math.min(Math.abs(zR - Z), Math.abs(Z - zL)),
+            Math.min(Math.abs(zD - Z), Math.abs(Z - zU))
+          ) / invZDiff;
 
         // Exact 3D tangent vectors across neighboring rays for distortion-free normals
         const pRx = ((x1 - intrinsics.cx) / intrinsics.fx) * zR;
@@ -818,21 +876,21 @@ export class MultiViewAligner {
         outCamNormals[i3 + 1] = ny;
         outCamNormals[i3 + 2] = nz;
 
-        // Perspective surfel radius proportional to pixel footprint in 3D space
+        // Crisp perspective surfel radius (~0.56x pixel spacing so Gaussians don't over-blur)
         outRadius[pCount] = Math.max(
-          0.012,
-          Math.min(0.055, (Z / intrinsics.fx) * step * 1.08)
+          0.008,
+          Math.min(0.032, (Z / intrinsics.fx) * step * 0.56)
         );
 
-        // Reject dark border vignettes, flying silhouette ribbons, and shallow grazing stretches
+        // Reject dark border vignettes, flying silhouette ribbons, and extreme grazing surfaces
         const i4 = idx * 4;
         const luma = (rgba[i4] + rgba[i4 + 1] + rgba[i4 + 2]) / 765;
         const borderMargin = px < 2 || px >= w - 2 || py < 2 || py >= h - 2;
 
-        if (relJump > 0.08 || cosTheta < 0.24 || borderMargin || luma < 0.015) {
+        if (unilateralJump > 0.055 || totalSpanJump > 0.14 || cosTheta < 0.22 || borderMargin || luma < 0.015) {
           outConfidence[pCount] = 0;
         } else {
-          const jumpPenalty = Math.max(0.25, 1 - relJump * 7.5);
+          const jumpPenalty = Math.max(0.3, 1 - totalSpanJump * 3.8);
           outConfidence[pCount] = (cosTheta * jumpPenalty) / Math.max(0.45, Z * Z);
           validCount++;
         }

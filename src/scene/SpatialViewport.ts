@@ -24,6 +24,7 @@ import {
   poseToMatrix,
   sampleContourMaskBlock,
 } from '../vision/multiViewAligner';
+import { OrbFeatureMatcher } from '../vision/orbFeatureMatcher';
 import {
   exportGaussianSplatBinary,
   exportMeshToOBJ,
@@ -32,15 +33,15 @@ import {
 
 export type CameraPreset = 'isometric' | 'front' | 'top' | 'pov' | 'inside360' | 'object360';
 
-const MAX_LIVE_POINTS = 192 * 144;
-const MAX_ACCUM_POINTS = 180_000;
-const MAX_SPARK_SPLATS = 131_072;
-const MAX_CONTOUR_POINTS = 60_000;
-const MAX_VOXELS = 36_000;
-const MAX_MESH_VERTS = 192 * 144;
-const MAX_MESH_INDICES = 191 * 143 * 6;
+const MAX_LIVE_POINTS = 320 * 240;
+const MAX_ACCUM_POINTS = 240_000;
+const MAX_SPARK_SPLATS = 196_608;
+const MAX_CONTOUR_POINTS = 90_000;
+const MAX_VOXELS = 72_000;
+const MAX_MESH_VERTS = 320 * 240;
+const MAX_MESH_INDICES = 319 * 239 * 6;
 const MAX_PATH_POINTS = 512;
-const MAX_KEYFRAME_MESHES = 20;
+const MAX_KEYFRAME_MESHES = 48;
 
 // Pre-allocated math helpers for zero-GC render and update loops
 const _vec3 = new THREE.Vector3();
@@ -93,8 +94,9 @@ export class SpatialViewport {
   private packedSplats: PackedSplats | null = null;
   private splatMesh: SplatMesh | null = null;
 
-  // Live point cloud & surface normals + Neural-MVS scratch buffers
+  // Live point cloud & surface normals + Neural-MVS & ORB-SLAM scratch buffers
   private aligner = new MultiViewAligner();
+  private orbMatcher = new OrbFeatureMatcher();
   private lastAlignmentResidualCm = 0;
   private lastContourFitScore = 0;
   private contourAcceptedCount = 0;
@@ -115,7 +117,7 @@ export class SpatialViewport {
   private liveCount = 0;
 
   // Unified Approximate 3D Cube Space Entity & Contours
-  private cubeGrid = new SpatialCubeGrid(0.04, MAX_ACCUM_POINTS);
+  private cubeGrid = new SpatialCubeGrid(0.03, MAX_ACCUM_POINTS);
   private accumGeo: THREE.BufferGeometry;
   private accumPoints: THREE.Points;
   private accumPositions = new Float32Array(MAX_ACCUM_POINTS * 3);
@@ -249,35 +251,35 @@ export class SpatialViewport {
     this.scene = new THREE.Scene();
     const bgHex = 0x080a0f;
     this.scene.background = new THREE.Color(bgHex);
-    this.scene.fog = new THREE.FogExp2(bgHex, 0.042);
+    this.scene.fog = new THREE.FogExp2(bgHex, 0.016);
 
     // Mandatory studio environment reflection
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    this.camera = new THREE.PerspectiveCamera(52, width / height, 0.05, 120);
-    this.camera.position.set(3.2, 2.2, 3.6);
+    this.camera = new THREE.PerspectiveCamera(52, width / height, 0.04, 160);
+    this.camera.position.set(0.45, 0.55, 1.35);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.06;
-    this.controls.minDistance = 0.6;
-    this.controls.maxDistance = 24;
+    this.controls.minDistance = 0.4;
+    this.controls.maxDistance = 34;
     this.controls.maxPolarAngle = Math.PI * 0.85;
-    this.controls.target.set(0, 0.1, -1.8);
+    this.controls.target.set(0, 0.05, -2.0);
     this.controls.update();
 
     this.controls.addEventListener('start', () => {
       this.transitionActive = false;
     });
 
-    // Initialize SparkJS 3D Gaussian Splatting pipeline with smooth cohesive ellipsoids
+    // Initialize SparkJS 3D Gaussian Splatting pipeline with crisp surface-aligned surfels
     try {
       this.sparkRenderer = new SparkRenderer({
         renderer: this.renderer,
         enable2DGS: false,
-        blurAmount: 0.22,
+        blurAmount: 0.06,
         focalAdjustment: 1.0,
         sortRadial: true,
         minSortIntervalMs: 32,
@@ -623,8 +625,9 @@ export class SpatialViewport {
     }
     this.livePoints.visible = mode === 'points' && this.accumCount === 0;
     this.accumPoints.visible = mode === 'points' && this.accumCount > 0;
-    this.surfaceMesh.visible = mode === 'mesh';
-    this.wireMesh.visible = mode === 'wireframe';
+    const hasPatches = this.accumMeshGroup.children.length > 0;
+    this.surfaceMesh.visible = mode === 'mesh' && !hasPatches;
+    this.wireMesh.visible = mode === 'wireframe' && !hasPatches;
     this.accumMeshGroup.visible = mode === 'mesh' || mode === 'wireframe';
     for (let i = 0; i < this.accumMeshGroup.children.length; i++) {
       const m = this.accumMeshGroup.children[i] as THREE.Mesh;
@@ -687,8 +690,8 @@ export class SpatialViewport {
         }
         break;
       case 'inside360':
-        _camGoalPos.set(0, 0.1, 0.18);
-        _camGoalTarget.set(0, 0.05, -0.4);
+        _camGoalPos.set(0, 0.08, 0.08);
+        _camGoalTarget.set(0, 0.05, -0.5);
         break;
       case 'object360':
         _camGoalPos.set(2.3, 1.35, 0.2);
@@ -699,6 +702,7 @@ export class SpatialViewport {
 
   clearAccumulatedSpace(): void {
     this.aligner.reset();
+    this.orbMatcher.clear();
     this.lastAlignmentResidualCm = 0;
     this.lastContourFitScore = 0;
     this.contourAcceptedCount = 0;
@@ -735,7 +739,19 @@ export class SpatialViewport {
       m.geometry.dispose();
       this.accumMeshGroup.remove(m);
     }
+    this.surfaceMesh.visible = this.renderMode === 'mesh';
+    this.wireMesh.visible = this.renderMode === 'wireframe';
     this.keyframeCount = 0;
+  }
+
+  getCubeCellCount(): number {
+    return this.cubeGrid.getCellCount();
+  }
+
+  flushLatestFrameFallback(frame: DepthFrame, config: ScanConfig, gyroUsed: boolean): boolean {
+    if (this.cubeGrid.getCellCount() > 0 || this.liveCount === 0) return false;
+    this.appendKeyframeToSpace(frame, config, this.liveCount, gyroUsed);
+    return this.cubeGrid.getCellCount() > 0;
   }
 
   setEraserConfig(active: boolean, radius: number): void {
@@ -973,18 +989,26 @@ export class SpatialViewport {
       this.contourPoints.visible = cIdx > 0;
     }
 
-    if (this.renderMode === 'mesh' || this.renderMode === 'wireframe') {
+    const hasAccumCells = this.cubeGrid.getCellCount() > 0;
+    const hasPatches = this.accumMeshGroup.children.length > 0;
+    if ((this.renderMode === 'mesh' || this.renderMode === 'wireframe') && !hasPatches) {
       this.rebuildMeshIndices();
     }
+    this.surfaceMesh.visible = this.renderMode === 'mesh' && !hasPatches;
+    this.wireMesh.visible = this.renderMode === 'wireframe' && !hasPatches;
 
     if (captureKeyframe) {
       this.appendKeyframeToSpace(frame, config, pCount, gyroUsed);
     }
 
-    if (this.renderMode === 'voxels') {
-      this.rebuildVoxels(config.cubeSize);
-    } else if (this.renderMode === 'splats') {
-      this.rebuildSplats();
+    // Only rebuild live preview splats/voxels before the first keyframe is fused;
+    // once cubeGrid has accumulated memory, syncFromCubeGrid() keeps all views merged cleanly.
+    if (!hasAccumCells && !captureKeyframe) {
+      if (this.renderMode === 'voxels') {
+        this.rebuildVoxels(config.cubeSize);
+      } else if (this.renderMode === 'splats') {
+        this.rebuildSplats();
+      }
     }
 
     return {
@@ -1056,11 +1080,22 @@ export class SpatialViewport {
     );
 
     const kfId = this.keyframeCount + 1;
-    const lockTranslation = config.scan360Type === 'room';
+    const lockTranslation = config.scan360Type !== 'object';
+
+    // 2.5. MIT jsfeat ORB feature extraction + ml-matrix SVD Kabsch RANSAC loop-closure alignment
+    const orbFeatures = this.orbMatcher.extractOrbFeatures(
+      rgba,
+      w,
+      h,
+      this.metricZScratch,
+      intrinsics
+    );
+    const orbRes = this.orbMatcher.registerWithORB(pose, orbFeatures, lockTranslation);
+    const orbSeedPose = orbRes.matched ? orbRes.alignedPose : pose;
 
     // 3. Structural Contour-to-Contour Edge Alignment (pre-alignment pass)
     const contourPreFit = this.aligner.evaluateAndRefineContourFit(
-      pose,
+      orbSeedPose,
       contourMask,
       this.camPositionsScratch,
       this.surfelConfScratch,
@@ -1073,13 +1108,14 @@ export class SpatialViewport {
       config.minContourFit,
       config.requireContourFit,
       lockTranslation,
-      false
+      false,
+      orbRes.matched
     );
 
     // 4. Dense Point-to-Plane ICP 6-DoF refinement when surfaces exist and not edgesOnlyMode
     let alignedPose = contourPreFit.alignedPose;
-    let residualCm = 0;
-    let icpInliers = 0;
+    let residualCm = orbRes.matched ? orbRes.residualCm : 0;
+    let icpInliers = orbRes.matched ? orbRes.inliers : 0;
 
     if (!config.edgesOnlyMode && this.cubeGrid.getCellCount() >= 180) {
       const alignRes = this.aligner.refinePoseAgainstGrid(
@@ -1096,8 +1132,10 @@ export class SpatialViewport {
         lockTranslation
       );
       alignedPose = alignRes.pose;
-      residualCm = alignRes.residualCm;
-      icpInliers = alignRes.icpInliers;
+      if (alignRes.residualCm > 0) {
+        residualCm = alignRes.residualCm;
+      }
+      icpInliers = Math.max(icpInliers, alignRes.icpInliers);
     }
 
     // 5. Final Contour-Fit Gate verification & commitment into 3D Contour Memory
@@ -1115,10 +1153,20 @@ export class SpatialViewport {
       config.minContourFit,
       config.requireContourFit,
       lockTranslation,
-      true
+      true,
+      orbRes.matched
     );
 
     alignedPose = finalFit.alignedPose;
+    if (config.scan360Type !== 'object') {
+      // Keep stationary/handheld room drift bounded so single-wall depth shifts can't launch the camera meters off-center
+      alignedPose.x = Math.max(-0.55, Math.min(0.55, alignedPose.x));
+      alignedPose.y = Math.max(-0.35, Math.min(0.35, alignedPose.y));
+      alignedPose.z = Math.max(-0.55, Math.min(0.55, alignedPose.z));
+      if (!gyroUsed) {
+        alignedPose.roll = Math.max(-0.18, Math.min(0.18, alignedPose.roll));
+      }
+    }
     this.lastContourFitScore = finalFit.fitScore;
     this.lastAlignmentResidualCm = residualCm;
 
@@ -1140,6 +1188,7 @@ export class SpatialViewport {
     }
 
     this.contourAcceptedCount++;
+    this.orbMatcher.commitKeyframe(kfId, alignedPose, orbFeatures);
     poseToMatrix(alignedPose, _mat4);
     const m = _mat4.elements;
     const isObjectMode = config.scan360Type === 'object';
@@ -1206,9 +1255,9 @@ export class SpatialViewport {
     }
 
     if (kfId % 3 === 0) {
-      this.cubeGrid.pruneStrayNoise();
+      this.cubeGrid.pruneStrayNoise(kfId, 2);
       if (!config.edgesOnlyMode) {
-        this.cubeGrid.refineSurfelsAndNormals();
+        this.cubeGrid.refineSurfelsAndNormals(false);
       }
     }
 
@@ -1236,6 +1285,18 @@ export class SpatialViewport {
     marker.scale.setScalar(0.62);
     this.keyframeGroup.add(marker);
     this.keyframeCount = kfId;
+
+    if (!config.edgesOnlyMode) {
+      this.appendMeshPatchFromPointmap(
+        ptRes.gridCols,
+        ptRes.gridRows,
+        alignedPose,
+        rgba,
+        step,
+        w,
+        config.depthScale
+      );
+    }
 
     if (this.keyframeGroup.children.length > 64) {
       const oldest = this.keyframeGroup.children[0] as THREE.LineSegments;
@@ -1267,9 +1328,21 @@ export class SpatialViewport {
   ): void {
     const step = Math.max(1, Math.round(config.densityStep));
     const kfId = this.keyframeCount + 1;
+    const lockTranslation = config.scan360Type !== 'object';
+    const intrinsics = createCameraIntrinsics(frame.width, frame.height, 56);
+
+    const orbFeatures = this.orbMatcher.extractOrbFeatures(
+      frame.rgba,
+      frame.width,
+      frame.height,
+      this.metricZScratch,
+      intrinsics
+    );
+    const orbRes = this.orbMatcher.registerWithORB(frame.pose, orbFeatures, lockTranslation);
+    const seedPose = orbRes.matched ? orbRes.alignedPose : frame.pose;
 
     const fitRes = this.aligner.evaluateAndRefineContourFit(
-      frame.pose,
+      seedPose,
       frame.contourMask,
       this.camPositionsScratch,
       this.surfelConfScratch,
@@ -1281,11 +1354,15 @@ export class SpatialViewport {
       kfId,
       config.minContourFit,
       config.requireContourFit,
-      config.scan360Type === 'room',
-      true
+      lockTranslation,
+      true,
+      orbRes.matched
     );
 
     this.lastContourFitScore = fitRes.fitScore;
+    if (orbRes.matched) {
+      this.lastAlignmentResidualCm = orbRes.residualCm;
+    }
     if (config.requireContourFit && !fitRes.accepted) {
       this.contourRejectedCount++;
       this.emitSpaceUpdated();
@@ -1294,6 +1371,7 @@ export class SpatialViewport {
 
     this.contourAcceptedCount++;
     const pose = fitRes.alignedPose;
+    this.orbMatcher.commitKeyframe(kfId, pose, orbFeatures);
     poseToMatrix(pose, _mat4);
     const m = _mat4.elements;
     const stride = liveCount > 9000 && !config.edgesOnlyMode ? 2 : 1;
@@ -1399,6 +1477,113 @@ export class SpatialViewport {
     }
   }
 
+  private appendMeshPatchFromPointmap(
+    gridCols: number,
+    gridRows: number,
+    alignedPose: CameraPose,
+    rgba: Uint8ClampedArray,
+    step: number,
+    frameWidth: number,
+    depthScale: number
+  ): void {
+    const vertCount = gridCols * gridRows;
+    if (gridCols < 2 || gridRows < 2 || vertCount === 0) return;
+
+    poseToMatrix(alignedPose, _mat4);
+    const m = _mat4.elements;
+    const positions = new Float32Array(vertCount * 3);
+    const colors = new Float32Array(vertCount * 3);
+
+    for (let gy = 0; gy < gridRows; gy++) {
+      const py = gy * step;
+      const rowOffset = py * frameWidth;
+      for (let gx = 0; gx < gridCols; gx++) {
+        const px = gx * step;
+        const pIdx = gy * gridCols + gx;
+        const i3 = pIdx * 3;
+        const cxp = this.camPositionsScratch[i3];
+        const cyp = this.camPositionsScratch[i3 + 1];
+        const czp = this.camPositionsScratch[i3 + 2];
+        positions[i3] = m[0] * cxp + m[4] * cyp + m[8] * czp + m[12];
+        positions[i3 + 1] = m[1] * cxp + m[5] * cyp + m[9] * czp + m[13];
+        positions[i3 + 2] = m[2] * cxp + m[6] * cyp + m[10] * czp + m[14];
+
+        const r4 = (rowOffset + px) * 4;
+        colors[i3] = rgba[r4] / 255;
+        colors[i3 + 1] = rgba[r4 + 1] / 255;
+        colors[i3 + 2] = rgba[r4 + 2] / 255;
+      }
+    }
+
+    const indices: number[] = [];
+    const maxJump = 0.42 * depthScale;
+    for (let gy = 0; gy < gridRows - 1; gy++) {
+      for (let gx = 0; gx < gridCols - 1; gx++) {
+        const a = gy * gridCols + gx;
+        const b = a + 1;
+        const c = a + gridCols;
+        const d = c + 1;
+        if (
+          this.surfelConfScratch[a] <= 0 ||
+          this.surfelConfScratch[b] <= 0 ||
+          this.surfelConfScratch[c] <= 0
+        ) {
+          // still check second triangle cleanly
+        } else {
+          const az = this.camPositionsScratch[a * 3 + 2];
+          const bz = this.camPositionsScratch[b * 3 + 2];
+          const cz = this.camPositionsScratch[c * 3 + 2];
+          if (
+            Math.abs(az - bz) < maxJump &&
+            Math.abs(az - cz) < maxJump &&
+            Math.abs(bz - cz) < maxJump
+          ) {
+            indices.push(a, c, b);
+          }
+        }
+        if (
+          this.surfelConfScratch[b] > 0 &&
+          this.surfelConfScratch[c] > 0 &&
+          this.surfelConfScratch[d] > 0
+        ) {
+          const bz = this.camPositionsScratch[b * 3 + 2];
+          const cz = this.camPositionsScratch[c * 3 + 2];
+          const dz = this.camPositionsScratch[d * 3 + 2];
+          if (
+            Math.abs(bz - dz) < maxJump &&
+            Math.abs(cz - dz) < maxJump &&
+            Math.abs(bz - cz) < maxJump
+          ) {
+            indices.push(b, c, d);
+          }
+        }
+      }
+    }
+
+    if (indices.length === 0) return;
+
+    const patchGeo = new THREE.BufferGeometry();
+    patchGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    patchGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    patchGeo.setIndex(indices);
+    patchGeo.computeVertexNormals();
+
+    const patchMesh = new THREE.Mesh(
+      patchGeo,
+      this.renderMode === 'wireframe' ? this.wireframeMat : this.meshMat
+    );
+    patchMesh.frustumCulled = false;
+    this.accumMeshGroup.add(patchMesh);
+    this.surfaceMesh.visible = false;
+    this.wireMesh.visible = false;
+
+    if (this.accumMeshGroup.children.length > MAX_KEYFRAME_MESHES) {
+      const oldestPatch = this.accumMeshGroup.children[0] as THREE.Mesh;
+      oldestPatch.geometry.dispose();
+      this.accumMeshGroup.remove(oldestPatch);
+    }
+  }
+
   private emitSpaceUpdated(): void {
     this.onSpaceUpdatedCb?.({
       cubeCellCount: this.cubeGrid.getCellCount(),
@@ -1468,8 +1653,8 @@ export class SpatialViewport {
 
         _splatNormal.set(cell.nx, cell.ny, cell.nz).normalize();
         _splatQuat.setFromUnitVectors(_zAxis, _splatNormal);
-        const sRadius = Math.max(0.012, Math.min(0.055, cell.radius));
-        const opacity = Math.min(0.98, 0.82 + cell.viewCount * 0.05 + cell.weight * 0.02);
+        const sRadius = Math.max(0.008, Math.min(0.032, cell.radius));
+        const opacity = Math.min(0.98, 0.86 + cell.viewCount * 0.04 + cell.weight * 0.02);
 
         setPackedSplat(
           packedArr,
@@ -1479,7 +1664,7 @@ export class SpatialViewport {
           cell.z,
           sRadius,
           sRadius,
-          sRadius * 0.42,
+          sRadius * 0.24,
           _splatQuat.x,
           _splatQuat.y,
           _splatQuat.z,
@@ -1499,7 +1684,7 @@ export class SpatialViewport {
           .set(this.liveNormals[i3], this.liveNormals[i3 + 1], this.liveNormals[i3 + 2])
           .normalize();
         _splatQuat.setFromUnitVectors(_zAxis, _splatNormal);
-        const sRadius = Math.max(0.012, Math.min(0.055, this.surfelRadiusScratch[i] || 0.026));
+        const sRadius = Math.max(0.008, Math.min(0.032, this.surfelRadiusScratch[i] || 0.016));
 
         setPackedSplat(
           packedArr,
@@ -1509,7 +1694,7 @@ export class SpatialViewport {
           this.livePositions[i3 + 2],
           sRadius,
           sRadius,
-          sRadius * 0.42,
+          sRadius * 0.24,
           _splatQuat.x,
           _splatQuat.y,
           _splatQuat.z,
