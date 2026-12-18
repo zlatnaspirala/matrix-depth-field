@@ -13,6 +13,7 @@ import {
   Plus,
   RotateCw,
   Scan,
+  ScanFace,
   ScanLine,
   SlidersHorizontal,
   Sparkles,
@@ -25,6 +26,7 @@ import type {
   CameraFacingMode,
   CameraSourceState,
   ColorMode,
+  FaceGenState,
   GyroReading,
   NeuralDepthState,
   RenderMode,
@@ -52,6 +54,8 @@ interface ControlDockProps {
   onColorModeChange: (mode: ColorMode) => void;
   config: ScanConfig;
   onConfigChange: (patch: Partial<ScanConfig>) => void;
+  onToggleFaceGen: () => void;
+  faceState: FaceGenState;
   onSelect360Type: (type: 'room' | 'object') => void;
   onCaptureKeyframe: () => void;
   onClearSpace: () => void;
@@ -89,6 +93,8 @@ export function ControlDock({
   onColorModeChange,
   config,
   onConfigChange,
+  onToggleFaceGen,
+  faceState,
   onSelect360Type,
   onCaptureKeyframe,
   onClearSpace,
@@ -190,19 +196,35 @@ export function ControlDock({
 
             <button
               type="button"
-              onClick={() => onConfigChange({ edgesOnlyMode: !config.edgesOnlyMode })}
-              title="Test mode: reconstruct and render only wall edges, room corners, and lights"
+              onClick={onToggleFaceGen}
+              title="3D Face Gen powered by MediaPipe Face Landmarker (478 landmarks, 854 triangles, live expressions)"
               className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                config.edgesOnlyMode
-                  ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
-                  : 'border-white/15 bg-white/5 text-slate-300 hover:bg-white/10'
+                config.faceGenMode
+                  ? 'border-fuchsia-400/65 bg-fuchsia-500/20 text-fuchsia-200'
+                  : 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/10'
               }`}
             >
-              <ScanLine className="h-3.5 w-3.5 text-cyan-400" />
-              <span>{config.edgesOnlyMode ? 'Edges Only On' : 'Edges Only'}</span>
+              <ScanFace className="h-3.5 w-3.5 text-fuchsia-300" />
+              <span>{config.faceGenMode ? 'Face Gen On' : 'Face Gen'}</span>
             </button>
 
-            {isRunning && (
+            {!config.faceGenMode && (
+              <button
+                type="button"
+                onClick={() => onConfigChange({ edgesOnlyMode: !config.edgesOnlyMode })}
+                title="Test mode: reconstruct and render only wall edges, room corners, and lights"
+                className={`flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  config.edgesOnlyMode
+                    ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
+                    : 'border-white/15 bg-white/5 text-slate-300 hover:bg-white/10'
+                }`}
+              >
+                <ScanLine className="h-3.5 w-3.5 text-cyan-400" />
+                <span>{config.edgesOnlyMode ? 'Edges Only On' : 'Edges Only'}</span>
+              </button>
+            )}
+
+            {isRunning && !config.faceGenMode && (
               <>
                 <button
                   type="button"
@@ -283,16 +305,16 @@ export function ControlDock({
               </>
             )}
 
-            {hasData && (
+            {hasData && !config.faceGenMode && (
               <>
                 <button
                   type="button"
                   onClick={onRefineSpace}
                   className="flex items-center gap-1.5 rounded-lg border border-cyan-400/30 bg-cyan-500/10 px-2.5 py-2 text-xs font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20 whitespace-nowrap shrink-0"
-                  title="Smooth surfel normals and prune stray ghost splats"
+                  title="Remove overlapping duplicate wall shells, reduce flat planar faces, and connect into one unified mesh"
                 >
                   <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
-                  <span>Refine 3D</span>
+                  <span>Deduplicate & Reduce</span>
                 </button>
 
                 <button
@@ -374,6 +396,46 @@ export function ControlDock({
           </div>
         </div>
 
+        {/* Contextual Face Gen Studio Strip when Face Gen mode is active */}
+        {config.faceGenMode && (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-fuchsia-400/25 bg-fuchsia-500/[0.08] px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="font-semibold text-fuchsia-200">
+                MediaPipe 3D Face Gen
+              </span>
+              <span className="text-slate-400 font-mono-tabular">
+                {faceState.status === 'loading'
+                  ? 'Loading FaceLandmarker WASM...'
+                  : faceState.status === 'error'
+                  ? faceState.message || 'Face model failed to load'
+                  : faceState.faceDetected
+                  ? `${faceState.landmarkCount} landmarks · ${faceState.triangleCount} triangles · ${faceState.expression}`
+                  : isRunning
+                  ? 'Center your face in front of the camera'
+                  : 'Click Start Webcam to generate 3D face'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onCameraPreset('face')}
+                className="rounded-md border border-fuchsia-400/35 bg-fuchsia-500/15 px-2.5 py-1 text-[11px] font-medium text-fuchsia-200 hover:bg-fuchsia-500/25 whitespace-nowrap"
+              >
+                Center Face
+              </button>
+              <button
+                type="button"
+                disabled={!faceState.faceDetected}
+                onClick={onExportOBJ}
+                className="flex items-center gap-1 rounded-md border border-fuchsia-400/35 bg-fuchsia-500/20 px-2.5 py-1 text-[11px] font-semibold text-fuchsia-100 hover:bg-fuchsia-500/30 disabled:opacity-40 whitespace-nowrap"
+              >
+                <Download className="h-3 w-3" />
+                <span>Export Face .OBJ</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Bottom Contextual Row */}
         <div className="mt-3 border-t border-white/10 pt-2.5">
           {activeTab === 'scan' && (
@@ -434,7 +496,10 @@ export function ControlDock({
 
               {/* Camera Angles */}
               <div className="flex flex-wrap items-center gap-1.5">
-                {(['isometric', 'front', 'top', 'pov', 'inside360', 'object360'] as CameraPreset[]).map((preset) => (
+                {(config.faceGenMode
+                  ? (['face', 'front', 'isometric'] as CameraPreset[])
+                  : (['isometric', 'front', 'top', 'pov', 'inside360', 'object360'] as CameraPreset[])
+                ).map((preset) => (
                   <button
                     key={preset}
                     type="button"
@@ -447,6 +512,8 @@ export function ControlDock({
                       ? 'Inside 360°'
                       : preset === 'object360'
                       ? 'Object 360°'
+                      : preset === 'face'
+                      ? 'Face 3/4'
                       : preset}
                   </button>
                 ))}

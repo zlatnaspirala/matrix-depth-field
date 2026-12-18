@@ -37,9 +37,15 @@ const ARCHITECTURE_CREDITS = [
     url: 'https://github.com/inspirit/jsfeat',
   },
   {
+    name: 'MediaPipe Face Landmarker',
+    author: 'Google MediaPipe (Apache-2.0)',
+    role: '478-landmark 3D canonical face mesh generator with 854 manifold triangles and 52 ARKit expression blendshapes for real-time Face Gen.',
+    url: 'https://github.com/google-ai-edge/mediapipe',
+  },
+  {
     name: 'Spark 3DGS · Transformers.js · Three.js',
     author: 'World Labs · Hugging Face · Three.js Authors',
-    role: 'Surface-aligned 3D Gaussian Splatting WebGL renderer, browser ONNX runtime execution, and standard .SPLAT / .PLY / .OBJ / .JSON export.',
+    role: 'Surface-aligned 3D Gaussian Splatting WebGL renderer, browser ONNX runtime execution, and unified deduplicated .OBJ / .SPLAT / .PLY / .JSON export.',
     url: 'https://github.com/sparkjsdev/spark',
   },
 ];

@@ -96,6 +96,8 @@ export interface FrameSnapshot {
   pose: CameraPose;
   gyroUsed: boolean;
   contourCount: number;
+  motionVelocity: number;
+  angularVelocityDegSec: number;
   timestamp: number;
 }
 
@@ -113,6 +115,7 @@ export interface DepthFrame {
   pose: CameraPose;
   parallaxEnergy: number;
   motionVelocity: number;
+  angularVelocityDegSec: number;
   avgConfidence: number;
   keyframeRecommended: boolean;
   isNeuralSynced: boolean;
@@ -132,6 +135,7 @@ export interface ScanConfig {
   mirrorWebcam: boolean;
   isScanningSpace: boolean;
   scan360Type: Scan360Type;
+  faceGenMode: boolean;
   objectRadius: number;
   objectDepthCutoff: number;
   eraserActive: boolean;
@@ -155,6 +159,17 @@ export interface NeuralDepthState {
   message?: string;
 }
 
+export type FaceGenStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export interface FaceGenState {
+  status: FaceGenStatus;
+  faceDetected: boolean;
+  landmarkCount: number;
+  triangleCount: number;
+  expression: string;
+  message?: string;
+}
+
 export interface SpatialStats {
   livePoints: number;
   accumulatedPoints: number;
@@ -169,7 +184,10 @@ export interface SpatialStats {
   contourFitScore: number;
   contourAcceptedCount: number;
   contourRejectedCount: number;
+  droppedFastCount: number;
   anchoredEdgeCount: number;
+  meshTriangleCount: number;
+  meshReductionPct: number;
   roomDimensions: RoomDimensions | null;
 }
 

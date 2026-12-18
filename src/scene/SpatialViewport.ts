@@ -30,8 +30,20 @@ import {
   exportMeshToOBJ,
   exportPointCloudToPLY,
 } from '../vision/spatialExporters';
+import {
+  buildUnifiedReducedMesh,
+  type UnifiedReducedMesh,
+} from '../vision/intelligentMeshBuilder';
+import type { FaceMeshResult } from '../vision/faceMeshGenerator';
 
-export type CameraPreset = 'isometric' | 'front' | 'top' | 'pov' | 'inside360' | 'object360';
+export type CameraPreset =
+  | 'isometric'
+  | 'front'
+  | 'top'
+  | 'pov'
+  | 'inside360'
+  | 'object360'
+  | 'face';
 
 const MAX_LIVE_POINTS = 320 * 240;
 const MAX_ACCUM_POINTS = 240_000;
@@ -41,7 +53,6 @@ const MAX_VOXELS = 72_000;
 const MAX_MESH_VERTS = 320 * 240;
 const MAX_MESH_INDICES = 319 * 239 * 6;
 const MAX_PATH_POINTS = 512;
-const MAX_KEYFRAME_MESHES = 48;
 
 // Pre-allocated math helpers for zero-GC render and update loops
 const _vec3 = new THREE.Vector3();
@@ -151,12 +162,16 @@ export class SpatialViewport {
   private dragPlane = new THREE.Plane();
   private rayHitVec = new THREE.Vector3();
 
-  // Sculpted mesh + stitched keyframe surface patches + wireframe
+  // Sculpted live/face mesh + unified reduced multi-view mesh + wireframe
   private meshGeo: THREE.BufferGeometry;
   private meshMat: THREE.MeshStandardMaterial;
   private wireframeMat: THREE.MeshBasicMaterial;
   private surfaceMesh: THREE.Mesh;
   private wireMesh: THREE.Mesh;
+  private unifiedMeshGeo: THREE.BufferGeometry;
+  private unifiedMesh: THREE.Mesh;
+  private unifiedWireMesh: THREE.Mesh;
+  private unifiedMeshData: UnifiedReducedMesh | null = null;
   private accumMeshGroup = new THREE.Group();
   private meshPositions = new Float32Array(MAX_MESH_VERTS * 3);
   private meshColors = new Float32Array(MAX_MESH_VERTS * 3);
@@ -167,6 +182,13 @@ export class SpatialViewport {
   private lastGridRows = 0;
   private lastDepthScale = 1.15;
   private lastVoxelSize = 0.055;
+  private droppedFastCount = 0;
+
+  // Face Gen 3D mode state
+  private faceGenActive = false;
+  private faceVertexCount = 0;
+  private faceIndexCount = 0;
+  private faceNormals: Float32Array | null = null;
 
   // Volumetric voxel grid
   private voxelMesh: THREE.InstancedMesh;
@@ -191,7 +213,10 @@ export class SpatialViewport {
     contourFitScore: number;
     contourAcceptedCount: number;
     contourRejectedCount: number;
+    droppedFastCount: number;
     anchoredEdgeCount: number;
+    meshTriangleCount: number;
+    meshReductionPct: number;
     roomDimensions: RoomDimensions | null;
   }) => void;
 
@@ -205,7 +230,10 @@ export class SpatialViewport {
       contourFitScore: number;
       contourAcceptedCount: number;
       contourRejectedCount: number;
+      droppedFastCount: number;
       anchoredEdgeCount: number;
+      meshTriangleCount: number;
+      meshReductionPct: number;
       roomDimensions: RoomDimensions | null;
     }) => void
   ) {
@@ -258,7 +286,7 @@ export class SpatialViewport {
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    this.camera = new THREE.PerspectiveCamera(52, width / height, 0.04, 160);
+    this.camera = new THREE.PerspectiveCamera(54, width / height, 0.04, 160);
     this.camera.position.set(0.45, 0.55, 1.35);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -274,12 +302,13 @@ export class SpatialViewport {
       this.transitionActive = false;
     });
 
-    // Initialize SparkJS 3D Gaussian Splatting pipeline with crisp surface-aligned surfels
+    // Initialize SparkJS 2D Gaussian Splatting (oriented flat tangent disks)
     try {
       this.sparkRenderer = new SparkRenderer({
         renderer: this.renderer,
-        enable2DGS: false,
-        blurAmount: 0.06,
+        enable2DGS: true,
+        blurAmount: 0.14,
+        falloff: 0.78,
         focalAdjustment: 1.0,
         sortRadial: true,
         minSortIntervalMs: 32,
@@ -396,6 +425,18 @@ export class SpatialViewport {
     this.wireMesh.frustumCulled = false;
     this.wireMesh.visible = false;
     this.scene.add(this.wireMesh);
+
+    // Unified connected & intelligently deduplicated multi-view room/object mesh
+    this.unifiedMeshGeo = new THREE.BufferGeometry();
+    this.unifiedMesh = new THREE.Mesh(this.unifiedMeshGeo, this.meshMat);
+    this.unifiedMesh.frustumCulled = false;
+    this.unifiedMesh.visible = false;
+    this.scene.add(this.unifiedMesh);
+
+    this.unifiedWireMesh = new THREE.Mesh(this.unifiedMeshGeo, this.wireframeMat);
+    this.unifiedWireMesh.frustumCulled = false;
+    this.unifiedWireMesh.visible = false;
+    this.scene.add(this.unifiedWireMesh);
 
     this.accumMeshGroup.visible = false;
     this.scene.add(this.accumMeshGroup);
@@ -623,22 +664,46 @@ export class SpatialViewport {
     if (this.splatMesh) {
       this.splatMesh.visible = mode === 'splats';
     }
+    if (this.faceGenActive) {
+      this.livePoints.visible = mode === 'points';
+      this.accumPoints.visible = false;
+      this.surfaceMesh.visible = mode === 'mesh';
+      this.wireMesh.visible = mode === 'wireframe';
+      this.unifiedMesh.visible = false;
+      this.unifiedWireMesh.visible = false;
+      this.accumMeshGroup.visible = false;
+      this.voxelMesh.visible = mode === 'voxels';
+      if (mode === 'splats') {
+        this.rebuildSplats();
+      } else if (mode === 'voxels') {
+        this.rebuildVoxels(this.lastVoxelSize);
+      }
+      return;
+    }
+
+    const hasUnified =
+      this.cubeGrid.getCellCount() > 0 &&
+      (this.unifiedMeshData?.triangleCount ?? 0) > 0;
     this.livePoints.visible = mode === 'points' && this.accumCount === 0;
     this.accumPoints.visible = mode === 'points' && this.accumCount > 0;
-    const hasPatches = this.accumMeshGroup.children.length > 0;
-    this.surfaceMesh.visible = mode === 'mesh' && !hasPatches;
-    this.wireMesh.visible = mode === 'wireframe' && !hasPatches;
-    this.accumMeshGroup.visible = mode === 'mesh' || mode === 'wireframe';
-    for (let i = 0; i < this.accumMeshGroup.children.length; i++) {
-      const m = this.accumMeshGroup.children[i] as THREE.Mesh;
-      m.material = mode === 'wireframe' ? this.wireframeMat : this.meshMat;
+    this.accumMeshGroup.visible = false;
+
+    if ((mode === 'mesh' || mode === 'wireframe') && this.cubeGrid.getCellCount() > 0) {
+      this.rebuildUnifiedMesh();
     }
+    const unifiedReady = (this.unifiedMeshData?.triangleCount ?? 0) > 0;
+
+    this.unifiedMesh.visible = mode === 'mesh' && unifiedReady;
+    this.unifiedWireMesh.visible = mode === 'wireframe' && unifiedReady;
+    this.surfaceMesh.visible = mode === 'mesh' && !unifiedReady;
+    this.wireMesh.visible = mode === 'wireframe' && !unifiedReady;
     this.voxelMesh.visible = mode === 'voxels';
+
     if (mode === 'splats') {
       this.rebuildSplats();
-    } else if ((mode === 'mesh' || mode === 'wireframe') && this.meshVertCount > 0) {
+    } else if ((mode === 'mesh' || mode === 'wireframe') && !unifiedReady && this.meshVertCount > 0) {
       this.rebuildMeshIndices();
-    } else if (mode === 'voxels' && (this.cubeGrid.getCellCount() > 0 || this.liveCount > 0)) {
+    } else if (mode === 'voxels' && (hasUnified || this.cubeGrid.getCellCount() > 0 || this.liveCount > 0)) {
       this.rebuildVoxels(this.lastVoxelSize);
     }
   }
@@ -657,6 +722,173 @@ export class SpatialViewport {
     this.autoTurntable = enabled && !this.isSoftwareGl;
     this.controls.autoRotate = this.autoTurntable;
     this.controls.autoRotateSpeed = 1.4;
+  }
+
+  setFaceGenMode(enabled: boolean): void {
+    this.faceGenActive = enabled;
+    if (enabled) {
+      this.liveCameraRig.visible = false;
+      this.keyframeGroup.visible = false;
+      this.roomBoundsHelper.visible = false;
+      this.contourPoints.visible = false;
+      this.cameraPathLine.visible = false;
+      this.accumPoints.visible = false;
+      this.unifiedMesh.visible = false;
+      this.unifiedWireMesh.visible = false;
+      this.accumMeshGroup.visible = false;
+      this.setCameraPreset('face');
+    } else {
+      this.faceVertexCount = 0;
+      this.faceIndexCount = 0;
+      this.faceNormals = null;
+      this.liveCameraRig.visible = true;
+      this.keyframeGroup.visible = true;
+      this.syncFromCubeGrid();
+    }
+    this.setRenderMode(this.renderMode);
+  }
+
+  updateFromFaceGen(face: FaceMeshResult): void {
+    this.faceGenActive = true;
+    this.liveCameraRig.visible = false;
+    this.keyframeGroup.visible = false;
+    this.roomBoundsHelper.visible = false;
+    this.contourPoints.visible = false;
+    this.cameraPathLine.visible = false;
+    this.accumPoints.visible = false;
+    this.unifiedMesh.visible = false;
+    this.unifiedWireMesh.visible = false;
+    this.accumMeshGroup.visible = false;
+
+    if (!face.detected || face.vertexCount === 0) {
+      return;
+    }
+
+    const vCount = Math.min(MAX_MESH_VERTS, face.vertexCount);
+    const iCount = Math.min(MAX_MESH_INDICES, face.indices.length);
+
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < vCount; i++) {
+      const z = face.positions[i * 3 + 2];
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const zSpan = Math.max(0.04, maxZ - minZ);
+
+    for (let i = 0; i < vCount; i++) {
+      const i3 = i * 3;
+      const x = face.positions[i3];
+      const y = face.positions[i3 + 1];
+      const z = face.positions[i3 + 2];
+
+      this.meshPositions[i3] = x;
+      this.meshPositions[i3 + 1] = y;
+      this.meshPositions[i3 + 2] = z;
+      this.livePositions[i3] = x;
+      this.livePositions[i3 + 1] = y;
+      this.livePositions[i3 + 2] = z;
+
+      const nx = face.normals[i3];
+      const ny = face.normals[i3 + 1];
+      const nz = face.normals[i3 + 2];
+      this.liveNormals[i3] = nx;
+      this.liveNormals[i3 + 1] = ny;
+      this.liveNormals[i3 + 2] = nz;
+
+      let r = face.colors[i3];
+      let g = face.colors[i3 + 1];
+      let b = face.colors[i3 + 2];
+      if (this.colorMode === 'depth') {
+        const dNorm = (z - minZ) / zSpan;
+        depthToHeatmap(dNorm, _tmpColor);
+        r = _tmpColor.r;
+        g = _tmpColor.g;
+        b = _tmpColor.b;
+      } else if (this.colorMode === 'normals') {
+        r = 0.5 + nx * 0.5;
+        g = 0.5 + ny * 0.5;
+        b = 0.5 + nz * 0.5;
+      }
+
+      this.meshColors[i3] = r;
+      this.meshColors[i3 + 1] = g;
+      this.meshColors[i3 + 2] = b;
+      this.liveColors[i3] = r;
+      this.liveColors[i3 + 1] = g;
+      this.liveColors[i3 + 2] = b;
+      this.liveForeground[i] = 1;
+      this.surfelRadiusScratch[i] = 0.0085;
+    }
+
+    this.meshIndices.set(face.indices.subarray(0, iCount));
+    this.meshVertCount = vCount;
+    this.meshIndexCount = iCount;
+    this.faceVertexCount = vCount;
+    this.faceIndexCount = iCount;
+    this.faceNormals = face.normals;
+    this.liveCount = vCount;
+
+    (this.meshGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (this.meshGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+    this.meshGeo.getIndex()!.needsUpdate = true;
+    this.meshGeo.setDrawRange(0, iCount);
+    this.meshGeo.computeVertexNormals();
+
+    (this.livePointsGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+    (this.livePointsGeo.attributes.color as THREE.BufferAttribute).needsUpdate = true;
+    this.livePointsGeo.setDrawRange(0, vCount);
+
+    this.surfaceMesh.visible = this.renderMode === 'mesh';
+    this.wireMesh.visible = this.renderMode === 'wireframe';
+    this.livePoints.visible = this.renderMode === 'points';
+    if (this.splatMesh) {
+      this.splatMesh.visible = this.renderMode === 'splats';
+    }
+    this.voxelMesh.visible = this.renderMode === 'voxels';
+
+    if (this.renderMode === 'splats') {
+      this.rebuildFaceSplats(vCount);
+    } else if (this.renderMode === 'voxels') {
+      this.rebuildVoxels(0.014);
+    }
+  }
+
+  private rebuildFaceSplats(vCount: number): void {
+    if (!this.packedSplats || !this.splatMesh) return;
+    const packedArr = this.packedSplats.ensureSplats(MAX_SPARK_SPLATS);
+    const count = Math.min(vCount, MAX_SPARK_SPLATS);
+    for (let i = 0; i < count; i++) {
+      const i3 = i * 3;
+      _splatNormal
+        .set(this.liveNormals[i3], this.liveNormals[i3 + 1], this.liveNormals[i3 + 2])
+        .normalize();
+      _splatQuat.setFromUnitVectors(_zAxis, _splatNormal);
+      const sRadius = 0.011;
+      setPackedSplat(
+        packedArr,
+        i,
+        this.livePositions[i3],
+        this.livePositions[i3 + 1],
+        this.livePositions[i3 + 2],
+        sRadius,
+        sRadius,
+        0,
+        _splatQuat.x,
+        _splatQuat.y,
+        _splatQuat.z,
+        _splatQuat.w,
+        0.95,
+        this.liveColors[i3],
+        this.liveColors[i3 + 1],
+        this.liveColors[i3 + 2]
+      );
+    }
+    this.packedSplats.numSplats = count;
+    this.packedSplats.needsUpdate = true;
+    this.splatMesh.numSplats = count;
+    this.splatMesh.updateGenerator();
+    this.sparkRenderer?.setDirty();
   }
 
   setCameraPreset(preset: CameraPreset, currentPose?: CameraPose): void {
@@ -697,6 +929,10 @@ export class SpatialViewport {
         _camGoalPos.set(2.3, 1.35, 0.2);
         _camGoalTarget.set(0, 0, -1.9);
         break;
+      case 'face':
+        _camGoalPos.set(0.14, 0.08, 0.16);
+        _camGoalTarget.set(0, 0.05, -0.55);
+        break;
     }
   }
 
@@ -707,6 +943,11 @@ export class SpatialViewport {
     this.lastContourFitScore = 0;
     this.contourAcceptedCount = 0;
     this.contourRejectedCount = 0;
+    this.droppedFastCount = 0;
+    this.unifiedMeshData = null;
+    this.faceVertexCount = 0;
+    this.faceIndexCount = 0;
+    this.faceNormals = null;
     this.cubeGrid.clear();
     this.accumCount = 0;
     this.accumGeo.setDrawRange(0, 0);
@@ -739,6 +980,12 @@ export class SpatialViewport {
       m.geometry.dispose();
       this.accumMeshGroup.remove(m);
     }
+    this.unifiedMeshGeo.setIndex([]);
+    this.unifiedMeshGeo.deleteAttribute('position');
+    this.unifiedMeshGeo.deleteAttribute('color');
+    this.unifiedMeshGeo.deleteAttribute('normal');
+    this.unifiedMesh.visible = false;
+    this.unifiedWireMesh.visible = false;
     this.surfaceMesh.visible = this.renderMode === 'mesh';
     this.wireMesh.visible = this.renderMode === 'wireframe';
     this.keyframeCount = 0;
@@ -749,7 +996,7 @@ export class SpatialViewport {
   }
 
   flushLatestFrameFallback(frame: DepthFrame, config: ScanConfig, gyroUsed: boolean): boolean {
-    if (this.cubeGrid.getCellCount() > 0 || this.liveCount === 0) return false;
+    if (this.faceGenActive || this.cubeGrid.getCellCount() > 0 || this.liveCount === 0) return false;
     this.appendKeyframeToSpace(frame, config, this.liveCount, gyroUsed);
     return this.cubeGrid.getCellCount() > 0;
   }
@@ -769,6 +1016,12 @@ export class SpatialViewport {
   setRoomOverlayVisibility(showBounds: boolean, showPath: boolean): void {
     this.showRoomBounds = showBounds;
     this.showCameraPath = showPath;
+    if (this.faceGenActive) {
+      this.roomBoundsHelper.visible = false;
+      this.cameraPathLine.visible = false;
+      this.contourPoints.visible = false;
+      return;
+    }
     this.roomBoundsHelper.visible = showBounds && this.roomDimensions !== null;
     this.cameraPathLine.visible = showPath && this.savedCameraPath.length > 1;
     this.contourPoints.visible = showBounds && this.contourCount > 0;
@@ -778,6 +1031,7 @@ export class SpatialViewport {
     const removed = this.cubeGrid.pruneStrayNoise();
     if (removed > 0) {
       this.syncFromCubeGrid();
+      this.rebuildUnifiedMesh();
     }
     return removed;
   }
@@ -786,7 +1040,45 @@ export class SpatialViewport {
     const removed = this.cubeGrid.pruneStrayNoise();
     this.cubeGrid.refineSurfelsAndNormals();
     this.syncFromCubeGrid();
+    this.rebuildUnifiedMesh();
     return removed;
+  }
+
+  rebuildUnifiedMesh(): UnifiedReducedMesh | null {
+    if (this.cubeGrid.getCellCount() < 3) {
+      this.unifiedMeshData = null;
+      this.unifiedMesh.visible = false;
+      this.unifiedWireMesh.visible = false;
+      return null;
+    }
+    const unified = buildUnifiedReducedMesh(this.cubeGrid);
+    this.unifiedMeshData = unified;
+    if (unified.vertexCount > 0 && unified.triangleCount > 0) {
+      this.unifiedMeshGeo.setAttribute(
+        'position',
+        new THREE.BufferAttribute(unified.positions, 3)
+      );
+      this.unifiedMeshGeo.setAttribute(
+        'color',
+        new THREE.BufferAttribute(unified.colors, 3)
+      );
+      this.unifiedMeshGeo.setAttribute(
+        'normal',
+        new THREE.BufferAttribute(unified.normals, 3)
+      );
+      this.unifiedMeshGeo.setIndex(new THREE.BufferAttribute(unified.indices, 1));
+      this.unifiedMeshGeo.setDrawRange(0, unified.indices.length);
+      this.unifiedMeshGeo.computeBoundingSphere();
+
+      if (!this.faceGenActive) {
+        this.unifiedMesh.visible = this.renderMode === 'mesh';
+        this.unifiedWireMesh.visible = this.renderMode === 'wireframe';
+        this.surfaceMesh.visible = false;
+        this.wireMesh.visible = false;
+      }
+    }
+    this.emitSpaceUpdated();
+    return unified;
   }
 
   undoLastKeyframe(): number {
@@ -837,12 +1129,15 @@ export class SpatialViewport {
     contourFitScore: number;
     contourAcceptedCount: number;
     contourRejectedCount: number;
+    droppedFastCount: number;
     anchoredEdgeCount: number;
+    meshTriangleCount: number;
+    meshReductionPct: number;
     roomDimensions: RoomDimensions | null;
   } {
     const { width: w, height: h, depth, disparity, rgba, pose, contourMask } = frame;
     const step = Math.max(1, Math.round(config.densityStep));
-    const intrinsics = createCameraIntrinsics(w, h, 56);
+    const intrinsics = createCameraIntrinsics(w, h, 54);
 
     this.cubeGrid.setCubeSize(config.cubeSize);
     this.contourMat.size = config.edgesOnlyMode ? 0.062 : 0.045;
@@ -990,12 +1285,15 @@ export class SpatialViewport {
     }
 
     const hasAccumCells = this.cubeGrid.getCellCount() > 0;
-    const hasPatches = this.accumMeshGroup.children.length > 0;
-    if ((this.renderMode === 'mesh' || this.renderMode === 'wireframe') && !hasPatches) {
+    const hasUnifiedMesh = (this.unifiedMeshData?.triangleCount ?? 0) > 0;
+    if ((this.renderMode === 'mesh' || this.renderMode === 'wireframe') && !hasUnifiedMesh) {
       this.rebuildMeshIndices();
     }
-    this.surfaceMesh.visible = this.renderMode === 'mesh' && !hasPatches;
-    this.wireMesh.visible = this.renderMode === 'wireframe' && !hasPatches;
+    this.unifiedMesh.visible = this.renderMode === 'mesh' && hasUnifiedMesh;
+    this.unifiedWireMesh.visible = this.renderMode === 'wireframe' && hasUnifiedMesh;
+    this.surfaceMesh.visible = this.renderMode === 'mesh' && !hasUnifiedMesh;
+    this.wireMesh.visible = this.renderMode === 'wireframe' && !hasUnifiedMesh;
+    this.accumMeshGroup.visible = false;
 
     if (captureKeyframe) {
       this.appendKeyframeToSpace(frame, config, pCount, gyroUsed);
@@ -1022,16 +1320,18 @@ export class SpatialViewport {
       contourFitScore: this.lastContourFitScore,
       contourAcceptedCount: this.contourAcceptedCount,
       contourRejectedCount: this.contourRejectedCount,
+      droppedFastCount: this.droppedFastCount,
       anchoredEdgeCount: this.aligner.getAnchoredEdgeCount(),
+      meshTriangleCount: this.unifiedMeshData?.triangleCount ?? 0,
+      meshReductionPct: this.unifiedMeshData?.reductionPct ?? 0,
       roomDimensions: this.roomDimensions,
     };
   }
 
   /**
-   * Temporal-exact Neural-MVS Keyframe Fusion with Contour-Fit Gating:
-   * Pairs a Depth Anything V2 disparity map with its exact FrameSnapshot RGBA & Pose,
-   * aligns structural 3D contours against Contour Memory, rejects ghosted/drifted frames
-   * whose contours fail to fit, refines 6-DoF pose via ICP, and fuses dense or edge-only surfels.
+   * Temporal-exact Neural-MVS Keyframe Fusion with Velocity Guard & Contour-Fit Gating:
+   * Drops fast/motion-blurred frames before triangulation, pairs sharp frames with their
+   * exact RGBA & Pose, aligns contours against Contour Memory, and builds ONE deduplicated mesh.
    */
   fuseSyncedNeuralKeyframe(
     snapshot: FrameSnapshot,
@@ -1039,6 +1339,7 @@ export class SpatialViewport {
     config: ScanConfig
   ): {
     accepted: boolean;
+    droppedFast: boolean;
     fitScore: number;
     alignedPose: CameraPose;
     residualCm: number;
@@ -1050,21 +1351,65 @@ export class SpatialViewport {
     contourRejectedCount: number;
   } {
     const { width: w, height: h, rgba, pose, contourCount, gyroUsed, contourMask } = snapshot;
-    const step = Math.max(1, Math.round(config.densityStep));
-    const intrinsics = createCameraIntrinsics(w, h, 56);
-    this.cubeGrid.setCubeSize(config.cubeSize);
 
-    // 1. Align Depth Anything V2 raw disparity scale & shift to global map
+    // Velocity & Motion-Blur Guard: keep pose tracking running, but drop fast frames before baking geometry
+    if (snapshot.motionVelocity > 6.5 || snapshot.angularVelocityDegSec > 48) {
+      this.droppedFastCount++;
+      this.emitSpaceUpdated();
+      return {
+        accepted: false,
+        droppedFast: true,
+        fitScore: this.lastContourFitScore,
+        alignedPose: pose,
+        residualCm: this.lastAlignmentResidualCm,
+        icpInliers: 0,
+        keyframeCount: this.keyframeCount,
+        cubeCellCount: this.cubeGrid.getCellCount(),
+        anchoredEdgeCount: this.aligner.getAnchoredEdgeCount(),
+        contourAcceptedCount: this.contourAcceptedCount,
+        contourRejectedCount: this.contourRejectedCount,
+      };
+    }
+
+    const step = Math.max(1, Math.round(config.densityStep));
+    const intrinsics = createCameraIntrinsics(w, h, 54);
+    this.cubeGrid.setCubeSize(config.cubeSize);
+    const kfId = this.keyframeCount + 1;
+    const lockTranslation = config.scan360Type !== 'object';
+
+    // 1. Bootstrap disparity -> metric Z using current affine scale, then run ORB visual alignment FIRST
+    //    so Z-buffer scale regression projects the existing 3D map onto the rotation-corrected pose!
+    let seedAffine = this.aligner.getAffineParams();
+    if (!seedAffine.calibrated || this.cubeGrid.getCellCount() < 120) {
+      const cal = this.aligner.calibrateInitialScale(disparity, config.depthScale);
+      seedAffine = { scale: cal.scale, shift: cal.shift, calibrated: true };
+    }
+    for (let i = 0; i < w * h; i++) {
+      const invZ = Math.max(0.115, seedAffine.scale * disparity[i] + seedAffine.shift);
+      this.metricZScratch[i] = Math.max(0.36, Math.min(8.6, 1 / invZ));
+    }
+
+    const orbFeatures = this.orbMatcher.extractOrbFeatures(
+      rgba,
+      w,
+      h,
+      this.metricZScratch,
+      intrinsics
+    );
+    const orbRes = this.orbMatcher.registerWithORB(pose, orbFeatures, lockTranslation);
+    const orbSeedPose = orbRes.matched ? orbRes.alignedPose : pose;
+
+    // 2. Align Depth Anything V2 disparity (a*D + b = 1/Z) using the ORB-aligned camera pose
     const scaleRes = this.aligner.alignDisparityToGrid(
       disparity,
       rgba,
       intrinsics,
-      pose,
+      orbSeedPose,
       this.cubeGrid,
       config.depthScale
     );
 
-    // 2. Compute metric pointmap, analytical normals & flying-pixel filtering
+    // 3. Compute bilaterally-denoised metric pointmap, wide-stencil normals & flying-pixel mask
     const ptRes = this.aligner.computeMetricPointmap(
       disparity,
       rgba,
@@ -1079,21 +1424,20 @@ export class SpatialViewport {
       this.metricZScratch
     );
 
-    const kfId = this.keyframeCount + 1;
-    const lockTranslation = config.scan360Type !== 'object';
+    // Refresh ORB 3D cam coords using denoised/calibrated Z when orbiting an object
+    if (!lockTranslation && orbFeatures.length > 0) {
+      for (let i = 0; i < orbFeatures.length; i++) {
+        const f = orbFeatures[i];
+        const Z = this.metricZScratch[f.v * w + f.u];
+        if (Number.isFinite(Z) && Z >= 0.36 && Z <= 8.6) {
+          f.camX = ((f.u - intrinsics.cx) / intrinsics.fx) * Z;
+          f.camY = -((f.v - intrinsics.cy) / intrinsics.fy) * Z;
+          f.camZ = -Z;
+        }
+      }
+    }
 
-    // 2.5. MIT jsfeat ORB feature extraction + ml-matrix SVD Kabsch RANSAC loop-closure alignment
-    const orbFeatures = this.orbMatcher.extractOrbFeatures(
-      rgba,
-      w,
-      h,
-      this.metricZScratch,
-      intrinsics
-    );
-    const orbRes = this.orbMatcher.registerWithORB(pose, orbFeatures, lockTranslation);
-    const orbSeedPose = orbRes.matched ? orbRes.alignedPose : pose;
-
-    // 3. Structural Contour-to-Contour Edge Alignment (pre-alignment pass)
+    // 3.5. Structural Contour-to-Contour Edge Alignment (pre-alignment pass)
     const contourPreFit = this.aligner.evaluateAndRefineContourFit(
       orbSeedPose,
       contourMask,
@@ -1175,6 +1519,7 @@ export class SpatialViewport {
       this.emitSpaceUpdated();
       return {
         accepted: false,
+        droppedFast: false,
         fitScore: finalFit.fitScore,
         alignedPose,
         residualCm,
@@ -1286,16 +1631,8 @@ export class SpatialViewport {
     this.keyframeGroup.add(marker);
     this.keyframeCount = kfId;
 
-    if (!config.edgesOnlyMode) {
-      this.appendMeshPatchFromPointmap(
-        ptRes.gridCols,
-        ptRes.gridRows,
-        alignedPose,
-        rgba,
-        step,
-        w,
-        config.depthScale
-      );
+    if (kfId % 2 === 0 || this.renderMode === 'mesh' || this.renderMode === 'wireframe') {
+      this.rebuildUnifiedMesh();
     }
 
     if (this.keyframeGroup.children.length > 64) {
@@ -1308,6 +1645,7 @@ export class SpatialViewport {
 
     return {
       accepted: true,
+      droppedFast: false,
       fitScore: finalFit.fitScore,
       alignedPose,
       residualCm,
@@ -1329,7 +1667,7 @@ export class SpatialViewport {
     const step = Math.max(1, Math.round(config.densityStep));
     const kfId = this.keyframeCount + 1;
     const lockTranslation = config.scan360Type !== 'object';
-    const intrinsics = createCameraIntrinsics(frame.width, frame.height, 56);
+    const intrinsics = createCameraIntrinsics(frame.width, frame.height, 54);
 
     const orbFeatures = this.orbMatcher.extractOrbFeatures(
       frame.rgba,
@@ -1442,145 +1780,14 @@ export class SpatialViewport {
     this.keyframeGroup.add(marker);
     this.keyframeCount = kfId;
 
-    this.rebuildMeshIndices();
-    if (this.meshVertCount > 0 && this.meshIndexCount > 0) {
-      const patchGeo = new THREE.BufferGeometry();
-      patchGeo.setAttribute(
-        'position',
-        new THREE.BufferAttribute(this.meshPositions.slice(0, this.meshVertCount * 3), 3)
-      );
-      patchGeo.setAttribute(
-        'color',
-        new THREE.BufferAttribute(this.meshColors.slice(0, this.meshVertCount * 3), 3)
-      );
-      patchGeo.setIndex(
-        new THREE.BufferAttribute(this.meshIndices.slice(0, this.meshIndexCount), 1)
-      );
-      patchGeo.computeVertexNormals();
-      const patchMesh = new THREE.Mesh(
-        patchGeo,
-        this.renderMode === 'wireframe' ? this.wireframeMat : this.meshMat
-      );
-      patchMesh.frustumCulled = false;
-      this.accumMeshGroup.add(patchMesh);
-      if (this.accumMeshGroup.children.length > MAX_KEYFRAME_MESHES) {
-        const oldestPatch = this.accumMeshGroup.children[0] as THREE.Mesh;
-        oldestPatch.geometry.dispose();
-        this.accumMeshGroup.remove(oldestPatch);
-      }
+    if (kfId % 2 === 0 || this.renderMode === 'mesh' || this.renderMode === 'wireframe') {
+      this.rebuildUnifiedMesh();
     }
 
     if (this.keyframeGroup.children.length > 64) {
       const oldest = this.keyframeGroup.children[0] as THREE.LineSegments;
       (oldest.material as THREE.Material).dispose();
       this.keyframeGroup.remove(oldest);
-    }
-  }
-
-  private appendMeshPatchFromPointmap(
-    gridCols: number,
-    gridRows: number,
-    alignedPose: CameraPose,
-    rgba: Uint8ClampedArray,
-    step: number,
-    frameWidth: number,
-    depthScale: number
-  ): void {
-    const vertCount = gridCols * gridRows;
-    if (gridCols < 2 || gridRows < 2 || vertCount === 0) return;
-
-    poseToMatrix(alignedPose, _mat4);
-    const m = _mat4.elements;
-    const positions = new Float32Array(vertCount * 3);
-    const colors = new Float32Array(vertCount * 3);
-
-    for (let gy = 0; gy < gridRows; gy++) {
-      const py = gy * step;
-      const rowOffset = py * frameWidth;
-      for (let gx = 0; gx < gridCols; gx++) {
-        const px = gx * step;
-        const pIdx = gy * gridCols + gx;
-        const i3 = pIdx * 3;
-        const cxp = this.camPositionsScratch[i3];
-        const cyp = this.camPositionsScratch[i3 + 1];
-        const czp = this.camPositionsScratch[i3 + 2];
-        positions[i3] = m[0] * cxp + m[4] * cyp + m[8] * czp + m[12];
-        positions[i3 + 1] = m[1] * cxp + m[5] * cyp + m[9] * czp + m[13];
-        positions[i3 + 2] = m[2] * cxp + m[6] * cyp + m[10] * czp + m[14];
-
-        const r4 = (rowOffset + px) * 4;
-        colors[i3] = rgba[r4] / 255;
-        colors[i3 + 1] = rgba[r4 + 1] / 255;
-        colors[i3 + 2] = rgba[r4 + 2] / 255;
-      }
-    }
-
-    const indices: number[] = [];
-    const maxJump = 0.42 * depthScale;
-    for (let gy = 0; gy < gridRows - 1; gy++) {
-      for (let gx = 0; gx < gridCols - 1; gx++) {
-        const a = gy * gridCols + gx;
-        const b = a + 1;
-        const c = a + gridCols;
-        const d = c + 1;
-        if (
-          this.surfelConfScratch[a] <= 0 ||
-          this.surfelConfScratch[b] <= 0 ||
-          this.surfelConfScratch[c] <= 0
-        ) {
-          // still check second triangle cleanly
-        } else {
-          const az = this.camPositionsScratch[a * 3 + 2];
-          const bz = this.camPositionsScratch[b * 3 + 2];
-          const cz = this.camPositionsScratch[c * 3 + 2];
-          if (
-            Math.abs(az - bz) < maxJump &&
-            Math.abs(az - cz) < maxJump &&
-            Math.abs(bz - cz) < maxJump
-          ) {
-            indices.push(a, c, b);
-          }
-        }
-        if (
-          this.surfelConfScratch[b] > 0 &&
-          this.surfelConfScratch[c] > 0 &&
-          this.surfelConfScratch[d] > 0
-        ) {
-          const bz = this.camPositionsScratch[b * 3 + 2];
-          const cz = this.camPositionsScratch[c * 3 + 2];
-          const dz = this.camPositionsScratch[d * 3 + 2];
-          if (
-            Math.abs(bz - dz) < maxJump &&
-            Math.abs(cz - dz) < maxJump &&
-            Math.abs(bz - cz) < maxJump
-          ) {
-            indices.push(b, c, d);
-          }
-        }
-      }
-    }
-
-    if (indices.length === 0) return;
-
-    const patchGeo = new THREE.BufferGeometry();
-    patchGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    patchGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    patchGeo.setIndex(indices);
-    patchGeo.computeVertexNormals();
-
-    const patchMesh = new THREE.Mesh(
-      patchGeo,
-      this.renderMode === 'wireframe' ? this.wireframeMat : this.meshMat
-    );
-    patchMesh.frustumCulled = false;
-    this.accumMeshGroup.add(patchMesh);
-    this.surfaceMesh.visible = false;
-    this.wireMesh.visible = false;
-
-    if (this.accumMeshGroup.children.length > MAX_KEYFRAME_MESHES) {
-      const oldestPatch = this.accumMeshGroup.children[0] as THREE.Mesh;
-      oldestPatch.geometry.dispose();
-      this.accumMeshGroup.remove(oldestPatch);
     }
   }
 
@@ -1592,12 +1799,17 @@ export class SpatialViewport {
       contourFitScore: this.lastContourFitScore,
       contourAcceptedCount: this.contourAcceptedCount,
       contourRejectedCount: this.contourRejectedCount,
+      droppedFastCount: this.droppedFastCount,
       anchoredEdgeCount: this.aligner.getAnchoredEdgeCount(),
+      meshTriangleCount: this.unifiedMeshData?.triangleCount ?? 0,
+      meshReductionPct: this.unifiedMeshData?.reductionPct ?? 0,
       roomDimensions: this.roomDimensions,
     });
   }
 
   private syncFromCubeGrid(): void {
+    if (this.faceGenActive) return;
+
     const { pointCount, contourCount, dimensions } = this.cubeGrid.writeBuffers(
       this.accumPositions,
       this.accumColors,
@@ -1632,6 +1844,8 @@ export class SpatialViewport {
       this.rebuildVoxels(this.lastVoxelSize);
     } else if (this.renderMode === 'splats') {
       this.rebuildSplats();
+    } else if (this.renderMode === 'mesh' || this.renderMode === 'wireframe') {
+      this.rebuildUnifiedMesh();
     }
 
     this.emitSpaceUpdated();
@@ -1653,8 +1867,11 @@ export class SpatialViewport {
 
         _splatNormal.set(cell.nx, cell.ny, cell.nz).normalize();
         _splatQuat.setFromUnitVectors(_zAxis, _splatNormal);
-        const sRadius = Math.max(0.008, Math.min(0.032, cell.radius));
-        const opacity = Math.min(0.98, 0.86 + cell.viewCount * 0.04 + cell.weight * 0.02);
+        const sRadius = Math.max(
+          this.lastVoxelSize * 0.56,
+          Math.min(0.052, cell.radius * 1.15)
+        );
+        const opacity = Math.min(0.98, 0.88 + cell.viewCount * 0.04 + cell.weight * 0.02);
 
         setPackedSplat(
           packedArr,
@@ -1664,7 +1881,7 @@ export class SpatialViewport {
           cell.z,
           sRadius,
           sRadius,
-          sRadius * 0.24,
+          0,
           _splatQuat.x,
           _splatQuat.y,
           _splatQuat.z,
@@ -1684,7 +1901,10 @@ export class SpatialViewport {
           .set(this.liveNormals[i3], this.liveNormals[i3 + 1], this.liveNormals[i3 + 2])
           .normalize();
         _splatQuat.setFromUnitVectors(_zAxis, _splatNormal);
-        const sRadius = Math.max(0.008, Math.min(0.032, this.surfelRadiusScratch[i] || 0.016));
+        const sRadius = Math.max(
+          0.012,
+          Math.min(0.052, (this.surfelRadiusScratch[i] || 0.02) * 1.15)
+        );
 
         setPackedSplat(
           packedArr,
@@ -1694,7 +1914,7 @@ export class SpatialViewport {
           this.livePositions[i3 + 2],
           sRadius,
           sRadius,
-          sRadius * 0.24,
+          0,
           _splatQuat.x,
           _splatQuat.y,
           _splatQuat.z,
@@ -1843,6 +2063,9 @@ export class SpatialViewport {
   }
 
   exportPLY(): Blob {
+    if (this.faceGenActive && this.faceVertexCount > 0) {
+      return exportPointCloudToPLY(this.meshPositions, this.meshColors, this.faceVertexCount);
+    }
     if (this.accumCount > 0) {
       return exportPointCloudToPLY(this.accumPositions, this.accumColors, this.accumCount);
     }
@@ -1850,6 +2073,33 @@ export class SpatialViewport {
   }
 
   exportOBJ(): Blob {
+    if (this.faceGenActive && this.faceVertexCount > 0 && this.faceIndexCount > 0) {
+      return exportMeshToOBJ(
+        this.meshPositions,
+        this.meshColors,
+        this.faceVertexCount,
+        this.meshIndices,
+        this.faceIndexCount,
+        this.faceNormals ?? undefined,
+        'matrix_depth_field_face'
+      );
+    }
+
+    if (this.cubeGrid.getCellCount() > 0) {
+      const unified = this.unifiedMeshData ?? this.rebuildUnifiedMesh();
+      if (unified && unified.vertexCount > 0 && unified.triangleCount > 0) {
+        return exportMeshToOBJ(
+          unified.positions,
+          unified.colors,
+          unified.vertexCount,
+          unified.indices,
+          unified.indices.length,
+          unified.normals,
+          'matrix_depth_field_unified'
+        );
+      }
+    }
+
     if (this.meshIndexCount === 0 && this.meshVertCount > 0) {
       this.rebuildMeshIndices();
     }
@@ -2111,6 +2361,7 @@ export class SpatialViewport {
     this.eraserCursorMesh.geometry.dispose();
     (this.eraserCursorMesh.material as THREE.Material).dispose();
     this.meshGeo.dispose();
+    this.unifiedMeshGeo.dispose();
     this.meshMat.dispose();
     this.wireframeMat.dispose();
     this.voxelMesh.geometry.dispose();

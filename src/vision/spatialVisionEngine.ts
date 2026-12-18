@@ -56,6 +56,7 @@ export class SpatialVisionEngine {
   private neuralPoseAtCapture: CameraPose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
 
   private frameSeq = 0;
+  private lastProcessTime = 0;
   private snapshotRing: FrameSnapshot[] = [];
   private pinnedNeuralSnapshots = new Map<number, FrameSnapshot>();
   private readonly maxSnapshots = 48;
@@ -73,7 +74,7 @@ export class SpatialVisionEngine {
   constructor(width = 320, height = 240) {
     this.width = width;
     this.height = height;
-    this.intrinsics = createCameraIntrinsics(width, height, 56);
+    this.intrinsics = createCameraIntrinsics(width, height, 54);
 
     const len = width * height;
     const halfLen = (width >> 1) * (height >> 1);
@@ -126,6 +127,7 @@ export class SpatialVisionEngine {
   resetTracking(): void {
     this.hasPrevFrame = false;
     this.hasNeuralDepth = false;
+    this.lastProcessTime = 0;
     this.snapshotRing = [];
     this.pinnedNeuralSnapshots.clear();
     this.pose = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0 };
@@ -290,15 +292,41 @@ export class SpatialVisionEngine {
       if (source.readyState < 2 || source.videoWidth === 0) return null;
     }
 
+    const nowMs = performance.now();
+    const dtSec =
+      this.lastProcessTime > 0
+        ? Math.max(0.015, Math.min(0.25, (nowMs - this.lastProcessTime) / 1000))
+        : 0.04;
+    this.lastProcessTime = nowMs;
+
     this.frameSeq++;
     const frameId = this.frameSeq;
+
+    // Aspect-preserving center crop so 16:9 / portrait feeds map 1:1 to square 4:3 intrinsics
+    const srcW = source instanceof HTMLVideoElement ? source.videoWidth : source.width;
+    const srcH = source instanceof HTMLVideoElement ? source.videoHeight : source.height;
+    const srcAspect = srcW / Math.max(1, srcH);
+    const dstAspect = w / Math.max(1, h);
+    let sx = 0;
+    let sy = 0;
+    let sw = srcW;
+    let sh = srcH;
+    if (Math.abs(srcAspect - dstAspect) > 0.015) {
+      if (srcAspect > dstAspect) {
+        sw = srcH * dstAspect;
+        sx = (srcW - sw) * 0.5;
+      } else {
+        sh = srcW / dstAspect;
+        sy = (srcH - sh) * 0.5;
+      }
+    }
 
     this.offscreenCtx.save();
     if (config.mirrorWebcam) {
       this.offscreenCtx.translate(w, 0);
       this.offscreenCtx.scale(-1, 1);
     }
-    this.offscreenCtx.drawImage(source, 0, 0, w, h);
+    this.offscreenCtx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h);
     this.offscreenCtx.restore();
 
     const imageData = this.offscreenCtx.getImageData(0, 0, w, h);
@@ -367,6 +395,7 @@ export class SpatialVisionEngine {
     const features: TrackedFeature[] = [];
     let parallaxEnergy = 0;
     let motionVelocity = 0;
+    let angularVelocityDegSec = gyro?.available ? gyro.angularVelocityDegSec : 0;
     let avgConfidence = 0;
 
     if (this.hasPrevFrame) {
@@ -505,6 +534,7 @@ export class SpatialVisionEngine {
           this.pose.yaw = gyro.yaw + this.poseBias.yaw;
           this.pose.pitch = Math.max(-1.15, Math.min(1.15, gyro.pitch + this.poseBias.pitch));
           this.pose.roll = Math.max(-0.6, Math.min(0.6, gyro.roll + this.poseBias.roll));
+          angularVelocityDegSec = gyro.angularVelocityDegSec;
           if (config.scan360Type !== 'object') {
             this.pose.x = 0;
             this.pose.y = 0;
@@ -523,6 +553,8 @@ export class SpatialVisionEngine {
 
           const yawDelta = Math.atan2(effDx, this.intrinsics.fx);
           const pitchDelta = Math.atan2(effDy, this.intrinsics.fy);
+          const stepDeg = (Math.hypot(yawDelta, pitchDelta) * 180) / Math.PI;
+          angularVelocityDegSec = stepDeg / dtSec;
 
           this.pose.yaw += yawDelta;
           this.pose.pitch = Math.max(-0.85, Math.min(0.85, this.pose.pitch + pitchDelta));
@@ -538,6 +570,9 @@ export class SpatialVisionEngine {
             this.pose.z = -r + Math.cos(theta) * r;
             this.pose.y = -Math.sin(this.pose.pitch) * r * 0.35;
           }
+        } else {
+          const stepDeg = (Math.atan2(motionMag, this.intrinsics.fx) * 180) / Math.PI;
+          angularVelocityDegSec = Math.max(angularVelocityDegSec, stepDeg / dtSec);
         }
 
         for (let i = 0; i < flowSamples.length; i++) {
@@ -695,6 +730,8 @@ export class SpatialVisionEngine {
       pose: { ...this.pose },
       gyroUsed: Boolean(gyro?.available),
       contourCount,
+      motionVelocity,
+      angularVelocityDegSec,
       timestamp: performance.now(),
     };
     this.snapshotRing.push(snapshot);
@@ -729,6 +766,7 @@ export class SpatialVisionEngine {
       pose: { ...this.pose },
       parallaxEnergy,
       motionVelocity,
+      angularVelocityDegSec,
       avgConfidence,
       keyframeRecommended: config.scan360Type !== 'none' ? poseDelta > 0.14 : poseDelta > 0.15,
       isNeuralSynced: neuralFresh,
@@ -981,11 +1019,14 @@ export class SpatialVisionEngine {
       }
     }
 
-    // Refine 1px around coarse minimum
+    // Refine 1px around coarse minimum + store 3x3 SAD grid for subpixel quadratic fit
     const cx = bestDx;
     const cy = bestDy;
-    for (let dy = cy - 1; dy <= cy + 1; dy++) {
-      for (let dx = cx - 1; dx <= cx + 1; dx++) {
+    const sadGrid = new Float64Array(9);
+    for (let oy = -1; oy <= 1; oy++) {
+      for (let ox = -1; ox <= 1; ox++) {
+        const dx = cx + ox;
+        const dy = cy + oy;
         let sad = 0;
         let samples = 0;
         for (let y = marginY; y < h - marginY; y += 3) {
@@ -997,6 +1038,7 @@ export class SpatialVisionEngine {
           }
         }
         const meanSad = sad / Math.max(1, samples);
+        sadGrid[(oy + 1) * 3 + (ox + 1)] = meanSad;
         if (meanSad < bestSad) {
           bestSad = meanSad;
           bestDx = dx;
@@ -1005,14 +1047,29 @@ export class SpatialVisionEngine {
       }
     }
 
+    // Subpixel parabolic interpolation along X and Y around (cx, cy) if minimum is interior
+    let subDx = bestDx;
+    let subDy = bestDy;
+    if (bestDx === cx && bestDy === cy) {
+      const c0 = sadGrid[4];
+      const denomX = sadGrid[3] - 2 * c0 + sadGrid[5];
+      if (denomX > 1e-6) {
+        subDx += Math.max(-0.5, Math.min(0.5, (0.5 * (sadGrid[3] - sadGrid[5])) / denomX));
+      }
+      const denomY = sadGrid[1] - 2 * c0 + sadGrid[7];
+      if (denomY > 1e-6) {
+        subDy += Math.max(-0.5, Math.min(0.5, (0.5 * (sadGrid[1] - sadGrid[7])) / denomY));
+      }
+    }
+
     const improvement = Math.max(0, zeroSad - bestSad);
     const confidence =
-      bestDx === 0 && bestDy === 0
+      Math.abs(subDx) < 0.08 && Math.abs(subDy) < 0.08
         ? bestSad < 0.08
           ? 0.5
           : 0.1
         : Math.min(1, improvement / Math.max(0.012, bestSad * 0.9));
-    return { dx: bestDx, dy: bestDy, confidence };
+    return { dx: subDx, dy: subDy, confidence };
   }
 
   private solveLucasKanade(

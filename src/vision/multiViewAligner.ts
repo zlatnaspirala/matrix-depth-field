@@ -12,7 +12,7 @@ const _v2 = new THREE.Vector3();
 export function createCameraIntrinsics(
   width: number,
   height: number,
-  verticalFovDeg = 56
+  verticalFovDeg = 54
 ): CameraIntrinsics {
   const fy = (height * 0.5) / Math.tan((verticalFovDeg * Math.PI) / 360);
   return {
@@ -169,12 +169,13 @@ export class MultiViewAligner {
   private mapColorR = new Float32Array(320 * 240);
   private mapColorG = new Float32Array(320 * 240);
   private mapColorB = new Float32Array(320 * 240);
+  private denoisedZScratch = new Float32Array(320 * 240);
   private mapBufferCount = 0;
 
   reset(): void {
     this.hasScale = false;
-    this.globalScale = 0.9;
-    this.globalShift = 0.2;
+    this.globalScale = 0.22;
+    this.globalShift = 0.14;
     this.contourMemory.clear();
   }
 
@@ -512,10 +513,10 @@ export class MultiViewAligner {
       const wy = fm[1] * c.lx + fm[5] * c.ly + fm[9] * c.lz + fm[13];
       const wz = fm[2] * c.lx + fm[6] * c.ly + fm[10] * c.lz + fm[14];
 
-      const nearest = this.findNearestContourAnchor(wx, wy, wz, 0.58);
+      const nearest = this.findNearestContourAnchor(wx, wy, wz, 0.42);
       if (!nearest) {
         frontierEdges++;
-      } else if (nearest.dist <= 0.36) {
+      } else if (nearest.dist <= 0.28) {
         strictMatches++;
       } else {
         nearMisses++;
@@ -528,10 +529,12 @@ export class MultiViewAligner {
     let fitRatio = 0;
     if (overlapCount >= 10) {
       fitRatio = strictMatches / overlapCount;
-      if (orbLocked && fitRatio >= minFitRatio * 0.55) {
+      if (orbLocked && fitRatio >= minFitRatio * 0.45) {
         fitRatio = Math.max(fitRatio, minFitRatio);
-      } else if (frontierEdges >= 14 && frontierRatio >= 0.35 && strictMatches >= 3) {
-        // Swept into a new wall boundary with matching anchor seam — expand room!
+      } else if (frontierEdges >= 16 && frontierRatio >= 0.55) {
+        // Swept cleanly into an adjacent wall with mostly frontier edges — allow room expansion
+        fitRatio = Math.max(fitRatio, Math.max(0.68, minFitRatio));
+      } else if (frontierEdges >= 12 && frontierRatio >= 0.35 && strictMatches >= 3) {
         fitRatio = Math.max(fitRatio, Math.max(0.68, minFitRatio));
       }
     } else if (strictMatches >= 3) {
@@ -567,8 +570,8 @@ export class MultiViewAligner {
   }
 
   /**
-   * Initializes global affine disparity -> (1/Z) mapping proportionally around median
-   * disparity so flat walls stay flat instead of being stretched into funnels.
+   * Initializes global affine disparity -> (1/Z) mapping with a positive baseline shift
+   * so low-disparity walls/corners never blow up into 9m tunnels, while flat walls stay planar.
    */
   calibrateInitialScale(disparity: Float32Array, depthScale: number): { scale: number; shift: number } {
     const samples: number[] = [];
@@ -579,8 +582,8 @@ export class MultiViewAligner {
       }
     }
     if (samples.length < 16) {
-      this.globalScale = 0.65;
-      this.globalShift = 0.05;
+      this.globalScale = 0.22;
+      this.globalShift = 0.14;
       this.hasScale = true;
       return { scale: this.globalScale, shift: this.globalShift };
     }
@@ -589,26 +592,33 @@ export class MultiViewAligner {
     const dMed = samples[Math.floor(samples.length * 0.5)];
     const dHigh = samples[Math.floor(samples.length * 0.95)];
 
-    const invZMed = 1 / (2.15 * Math.max(0.55, depthScale));
-    const safeMed = Math.max(0.15, dMed - Math.min(0, dLow));
-    // Pure proportional disparity-to-(1/Z) keeps Depth Anything V2 scene proportions intact
-    let scale = invZMed / safeMed;
+    const safeDepthScale = Math.max(0.55, depthScale);
+    const invZMed = 1 / (2.2 * safeDepthScale);
+    const medSpan = Math.max(0.15, dMed - Math.min(0, dLow));
+    const propScale = invZMed / medSpan;
+
+    // Damp proportional slope slightly (~0.74x) and ensure a positive baseline shift so
+    // dim/low-disparity regions saturate cleanly around 4.8m–5.8m instead of stretching to infinity.
+    const maxInvZ = 1 / (0.62 / Math.max(0.65, Math.sqrt(safeDepthScale)));
+    const minInvZ = 1 / (5.4 * safeDepthScale);
+    const span = Math.max(0.08, dHigh - dLow);
+    const spanBoundScale = (maxInvZ - minInvZ) / span;
+
+    let scale = Math.min(propScale * 0.74, spanBoundScale);
+    scale = Math.max(1e-4, scale);
     let shift = invZMed - scale * dMed;
 
-    // Safeguard extreme quantile ranges so near stays >= 0.55m and far stays <= 9.2m
-    const maxInvZ = 1 / (0.58 / Math.max(0.65, Math.sqrt(depthScale)));
-    const minInvZ = 1 / (9.2 * Math.max(0.65, depthScale));
-    const span = Math.max(1e-3, dHigh - dLow);
-    const maxAllowedScale = (maxInvZ - minInvZ) / span;
-    if (scale > maxAllowedScale) {
-      scale = maxAllowedScale;
+    // Guarantee dLow stays within max indoor distance (<= 5.4m * depthScale)
+    if (scale * dLow + shift < minInvZ) {
+      const denom = Math.max(0.05, dMed - dLow);
+      scale = Math.max(1e-4, (invZMed - minInvZ) / denom);
       shift = invZMed - scale * dMed;
     }
 
     this.globalScale = scale;
-    this.globalShift = shift;
+    this.globalShift = Math.max(-0.04, Math.min(0.36, shift));
     this.hasScale = true;
-    return { scale, shift };
+    return { scale: this.globalScale, shift: this.globalShift };
   }
 
   /**
@@ -676,12 +686,22 @@ export class MultiViewAligner {
     const obsInvZ: number[] = [];
     const baseW: number[] = [];
 
-    for (let y = 2; y < h - 2; y += 2) {
+    for (let y = 3; y < h - 3; y += 2) {
       const row = y * w;
-      for (let x = 2; x < w - 2; x += 2) {
+      for (let x = 3; x < w - 3; x += 2) {
         const i = row + x;
         const mapInvZ = this.mapInvZBuffer[i];
         if (mapInvZ <= 0) continue;
+
+        const dVal = disparity[i];
+        if (!Number.isFinite(dVal)) continue;
+
+        // Skip unstable silhouette/discontinuity edges during scale-shift regression
+        const dispJump = Math.max(
+          Math.abs(disparity[i + 2] - disparity[i - 2]),
+          Math.abs(disparity[i + 2 * w] - disparity[i - 2 * w])
+        );
+        if (dispJump > Math.max(0.25, Math.abs(dVal) * 0.16)) continue;
 
         const i4 = i * 4;
         const r = rgba[i4] / 255;
@@ -692,14 +712,11 @@ export class MultiViewAligner {
           g - this.mapColorG[i],
           b - this.mapColorB[i]
         );
-        if (colorDist > 0.22) continue;
-
-        const dVal = disparity[i];
-        if (!Number.isFinite(dVal)) continue;
+        if (colorDist > 0.18) continue;
 
         obsD.push(dVal);
         obsInvZ.push(mapInvZ);
-        baseW.push(1 / (0.06 + colorDist));
+        baseW.push(1 / (0.05 + colorDist));
       }
     }
 
@@ -722,10 +739,10 @@ export class MultiViewAligner {
     let a = this.globalScale;
     let b = this.globalShift;
 
-    // 5 iterations of Huber-weighted Ridge IRLS solving invZ = a * D + b anchored gently to global prior
-    const huberDelta = 0.045;
-    const ridgeA = 18.0;
-    const ridgeB = relStdD < 0.14 ? 95.0 : 28.0;
+    // 5 iterations of Huber-weighted Ridge IRLS solving invZ = a * D + b anchored cleanly to global prior
+    const huberDelta = 0.038;
+    const ridgeA = 24.0;
+    const ridgeB = relStdD < 0.14 ? 110.0 : 38.0;
     for (let iter = 0; iter < 5; iter++) {
       let sw = ridgeB;
       let sxd = 0;
@@ -747,19 +764,19 @@ export class MultiViewAligner {
       const det = sw * sxx - sxd * sxd;
       if (det < 1e-8) break;
       const nextA = (sw * sxy - sxd * sy) / det;
-      const nextB = Math.max(-0.18, Math.min(0.28, (sy - nextA * sxd) / sw));
-      if (nextA > 1e-4 && nextA < this.globalScale * 1.55 && nextA > this.globalScale * 0.65) {
+      const nextB = Math.max(-0.04, Math.min(0.36, (sy - nextA * sxd) / sw));
+      if (nextA > 1e-4 && nextA < this.globalScale * 1.32 && nextA > this.globalScale * 0.75) {
         a = nextA;
         b = nextB;
       }
     }
 
     // Damped global scale/shift update anchored against sudden low-overlap distortion
-    const blendedScale = this.globalScale * 0.72 + a * 0.28;
-    const blendedShift = this.globalShift * 0.72 + b * 0.28;
+    const blendedScale = this.globalScale * 0.76 + a * 0.24;
+    const blendedShift = this.globalShift * 0.76 + b * 0.24;
     if (blendedScale > 1e-4) {
       this.globalScale = blendedScale;
-      this.globalShift = Math.max(-0.18, Math.min(0.28, blendedShift));
+      this.globalShift = Math.max(-0.04, Math.min(0.36, blendedShift));
     }
 
     return {
@@ -770,8 +787,9 @@ export class MultiViewAligner {
   }
 
   /**
-   * Converts aligned disparity into metric depth Z, exact camera-space surface points,
-   * analytical normals, perspective surfel radii, and silhouette flying-pixel rejection.
+   * Converts aligned disparity into metric depth Z, applies edge-preserving RGB+depth
+   * bilateral denoising to remove q8 staircase ripples on flat walls while preserving 90° edges,
+   * and computes wide-stencil analytical normals + flying-pixel rejection.
    */
   computeMetricPointmap(
     disparity: Float32Array,
@@ -788,15 +806,90 @@ export class MultiViewAligner {
   ): MetricPointmapResult {
     const w = intrinsics.width;
     const h = intrinsics.height;
+    const len = w * h;
 
-    // 1. Convert full disparity map -> metric depth map Z (in meters)
-    for (let i = 0; i < w * h; i++) {
-      const invZ = Math.max(0.105, scale * disparity[i] + shift);
-      outMetricZ[i] = Math.max(0.36, Math.min(9.5, 1 / invZ));
+    if (this.denoisedZScratch.length !== len) {
+      this.denoisedZScratch = new Float32Array(len);
     }
+
+    // 1. Convert raw disparity map -> initial metric depth map Z (in meters)
+    for (let i = 0; i < len; i++) {
+      const invZ = Math.max(0.115, scale * disparity[i] + shift);
+      this.denoisedZScratch[i] = Math.max(0.36, Math.min(8.6, 1 / invZ));
+    }
+
+    // 1.5. Separable 5-tap RGB+Depth Bilateral Filter eliminates neural quantization waves on flat walls
+    // Horizontal pass: denoisedZScratch -> outMetricZ
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const idx = row + x;
+        const z0 = this.denoisedZScratch[idx];
+        const i4 = idx * 4;
+        const r0 = rgba[i4] / 255;
+        const g0 = rgba[i4 + 1] / 255;
+        const b0 = rgba[i4 + 2] / 255;
+        const depthTol2 = Math.max(0.0025, z0 * 0.048 * (z0 * 0.048));
+
+        let sum = z0;
+        let wSum = 1;
+        for (let k = -2; k <= 2; k++) {
+          if (k === 0) continue;
+          const nx = x + k;
+          if (nx < 0 || nx >= w) continue;
+          const nIdx = row + nx;
+          const zn = this.denoisedZScratch[nIdx];
+          const dz = zn - z0;
+          const n4 = nIdx * 4;
+          const dr = rgba[n4] / 255 - r0;
+          const dg = rgba[n4 + 1] / 255 - g0;
+          const db = rgba[n4 + 2] / 255 - b0;
+          const dc2 = dr * dr + dg * dg + db * db;
+          const wgt = Math.exp(-(k * k) / 4.5 - dc2 / 0.025 - (dz * dz) / depthTol2);
+          sum += zn * wgt;
+          wSum += wgt;
+        }
+        outMetricZ[idx] = sum / wSum;
+      }
+    }
+
+    // Vertical pass: outMetricZ -> denoisedZScratch, then copy cleanly to outMetricZ
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        const z0 = outMetricZ[idx];
+        const i4 = idx * 4;
+        const r0 = rgba[i4] / 255;
+        const g0 = rgba[i4 + 1] / 255;
+        const b0 = rgba[i4 + 2] / 255;
+        const depthTol2 = Math.max(0.0025, z0 * 0.048 * (z0 * 0.048));
+
+        let sum = z0;
+        let wSum = 1;
+        for (let k = -2; k <= 2; k++) {
+          if (k === 0) continue;
+          const ny = y + k;
+          if (ny < 0 || ny >= h) continue;
+          const nIdx = ny * w + x;
+          const zn = outMetricZ[nIdx];
+          const dz = zn - z0;
+          const n4 = nIdx * 4;
+          const dr = rgba[n4] / 255 - r0;
+          const dg = rgba[n4 + 1] / 255 - g0;
+          const db = rgba[n4 + 2] / 255 - b0;
+          const dc2 = dr * dr + dg * dg + db * db;
+          const wgt = Math.exp(-(k * k) / 4.5 - dc2 / 0.025 - (dz * dz) / depthTol2);
+          sum += zn * wgt;
+          wSum += wgt;
+        }
+        this.denoisedZScratch[idx] = sum / wSum;
+      }
+    }
+    outMetricZ.set(this.denoisedZScratch);
 
     const gridCols = Math.floor(w / step);
     const gridRows = Math.floor(h / step);
+    const normalStep = Math.max(step * 2, 4);
     let pCount = 0;
     let validCount = 0;
 
@@ -818,24 +911,35 @@ export class MultiViewAligner {
         outCamPositions[i3 + 1] = yCam;
         outCamPositions[i3 + 2] = zCam;
 
-        // Silhouette discontinuity check
-        const x0 = Math.max(0, px - step);
-        const x1 = Math.min(w - 1, px + step);
-        const y0 = Math.max(0, py - step);
-        const y1 = Math.min(h - 1, py + step);
+        // Sharp silhouette discontinuity check at local step scale
+        const sx0 = Math.max(0, px - step);
+        const sx1 = Math.min(w - 1, px + step);
+        const sy0 = Math.max(0, py - step);
+        const sy1 = Math.min(h - 1, py + step);
+
+        const szL = outMetricZ[py * w + sx0];
+        const szR = outMetricZ[py * w + sx1];
+        const szU = outMetricZ[sy0 * w + px];
+        const szD = outMetricZ[sy1 * w + px];
+
+        const invZDiff = Math.max(0.35, Z);
+        const totalSpanJump = Math.max(Math.abs(szR - szL), Math.abs(szD - szU)) / invZDiff;
+        const unilateralJump =
+          Math.max(
+            Math.min(Math.abs(szR - Z), Math.abs(Z - szL)),
+            Math.min(Math.abs(szD - Z), Math.abs(Z - szU))
+          ) / invZDiff;
+
+        // Wider-baseline tangent stencil for stable low-noise surface normals
+        const x0 = Math.max(0, px - normalStep);
+        const x1 = Math.min(w - 1, px + normalStep);
+        const y0 = Math.max(0, py - normalStep);
+        const y1 = Math.min(h - 1, py + normalStep);
 
         const zL = outMetricZ[py * w + x0];
         const zR = outMetricZ[py * w + x1];
         const zU = outMetricZ[y0 * w + px];
         const zD = outMetricZ[y1 * w + px];
-
-        const invZDiff = Math.max(0.35, Z);
-        const totalSpanJump = Math.max(Math.abs(zR - zL), Math.abs(zD - zU)) / invZDiff;
-        const unilateralJump =
-          Math.max(
-            Math.min(Math.abs(zR - Z), Math.abs(Z - zL)),
-            Math.min(Math.abs(zD - Z), Math.abs(Z - zU))
-          ) / invZDiff;
 
         // Exact 3D tangent vectors across neighboring rays for distortion-free normals
         const pRx = ((x1 - intrinsics.cx) / intrinsics.fx) * zR;
@@ -876,10 +980,10 @@ export class MultiViewAligner {
         outCamNormals[i3 + 1] = ny;
         outCamNormals[i3 + 2] = nz;
 
-        // Crisp perspective surfel radius (~0.56x pixel spacing so Gaussians don't over-blur)
+        // Perspective surfel radius (~0.72x pixel spacing so overlapping 2DGS disks seal walls cleanly)
         outRadius[pCount] = Math.max(
-          0.008,
-          Math.min(0.032, (Z / intrinsics.fx) * step * 0.56)
+          0.012,
+          Math.min(0.048, (Z / intrinsics.fx) * step * 0.72)
         );
 
         // Reject dark border vignettes, flying silhouette ribbons, and extreme grazing surfaces
@@ -887,7 +991,7 @@ export class MultiViewAligner {
         const luma = (rgba[i4] + rgba[i4 + 1] + rgba[i4 + 2]) / 765;
         const borderMargin = px < 2 || px >= w - 2 || py < 2 || py >= h - 2;
 
-        if (unilateralJump > 0.055 || totalSpanJump > 0.14 || cosTheta < 0.22 || borderMargin || luma < 0.015) {
+        if (unilateralJump > 0.048 || totalSpanJump > 0.12 || cosTheta < 0.24 || borderMargin || luma < 0.015) {
           outConfidence[pCount] = 0;
         } else {
           const jumpPenalty = Math.max(0.3, 1 - totalSpanJump * 3.8);

@@ -111,54 +111,89 @@ export class SpatialCubeGrid {
     const iz = Math.round(z / s);
     const key = `${ix},${iy},${iz}`;
     const obsW = Math.max(0.15, Math.min(4.0, confidence));
+    const nLenIn = Math.hypot(nx, ny, nz) || 1;
+    const nnxIn = nx / nLenIn;
+    const nnyIn = ny / nLenIn;
+    const nnzIn = nz / nLenIn;
 
-    const existing = this.cells.get(key);
-    if (existing) {
-      const w = existing.weight;
+    let target = this.cells.get(key);
+
+    // If exact voxel is empty, check adjacent voxels along the same surface plane so
+    // slight depth jitter fuses onto the ONE true wall plane instead of creating parallel shells.
+    if (!target) {
+      const maxNormalDist = s * 1.35;
+      const maxLateralDist2 = (s * 0.92) * (s * 0.92);
+      let bestScore = Infinity;
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            if (dx === 0 && dy === 0 && dz === 0) continue;
+            const nb = this.cells.get(`${ix + dx},${iy + dy},${iz + dz}`);
+            if (!nb) continue;
+            const nDot = nb.nx * nnxIn + nb.ny * nnyIn + nb.nz * nnzIn;
+            if (nDot < 0.80) continue;
+
+            const ddx = x - nb.x;
+            const ddy = y - nb.y;
+            const ddz = z - nb.z;
+            const alongNormal = Math.abs(ddx * nb.nx + ddy * nb.ny + ddz * nb.nz);
+            if (alongNormal > maxNormalDist) continue;
+            const dist2 = ddx * ddx + ddy * ddy + ddz * ddz;
+            const lateral2 = Math.max(0, dist2 - alongNormal * alongNormal);
+            if (lateral2 <= maxLateralDist2 && dist2 < bestScore) {
+              bestScore = dist2;
+              target = nb;
+            }
+          }
+        }
+      }
+    }
+
+    if (target) {
+      const w = target.weight;
       // Reject severe normal inversion outliers from grazing artifacts
-      const nDot = existing.nx * nx + existing.ny * ny + existing.nz * nz;
-      if (existing.viewCount >= 2 && nDot < -0.25) {
+      const nDot = target.nx * nnxIn + target.ny * nnyIn + target.nz * nnzIn;
+      if (target.viewCount >= 2 && nDot < -0.25) {
         return;
       }
 
-      const colorDist = Math.hypot(r - existing.r, g - existing.g, b - existing.b);
-      const colorTrust = existing.viewCount >= 2 && colorDist > 0.35 ? 0.2 : 1.0;
+      const colorDist = Math.hypot(r - target.r, g - target.g, b - target.b);
+      const colorTrust = target.viewCount >= 2 && colorDist > 0.35 ? 0.2 : 1.0;
       const effW = obsW * colorTrust;
 
       const totalW = w + effW;
       const inv = 1 / totalW;
-      existing.x = (existing.x * w + x * effW) * inv;
-      existing.y = (existing.y * w + y * effW) * inv;
-      existing.z = (existing.z * w + z * effW) * inv;
-      existing.r = (existing.r * w + r * effW) * inv;
-      existing.g = (existing.g * w + g * effW) * inv;
-      existing.b = (existing.b * w + b * effW) * inv;
-      existing.radius = (existing.radius * w + surfelRadius * effW) * inv;
+      target.x = (target.x * w + x * effW) * inv;
+      target.y = (target.y * w + y * effW) * inv;
+      target.z = (target.z * w + z * effW) * inv;
+      target.r = (target.r * w + r * effW) * inv;
+      target.g = (target.g * w + g * effW) * inv;
+      target.b = (target.b * w + b * effW) * inv;
+      target.radius = (target.radius * w + surfelRadius * effW) * inv;
 
-      const nnx = (existing.nx * w + nx * effW) * inv;
-      const nny = (existing.ny * w + ny * effW) * inv;
-      const nnz = (existing.nz * w + nz * effW) * inv;
+      const nnx = (target.nx * w + nnxIn * effW) * inv;
+      const nny = (target.ny * w + nnyIn * effW) * inv;
+      const nnz = (target.nz * w + nnzIn * effW) * inv;
       const nLen = Math.hypot(nnx, nny, nnz) || 1;
-      existing.nx = nnx / nLen;
-      existing.ny = nny / nLen;
-      existing.nz = nnz / nLen;
+      target.nx = nnx / nLen;
+      target.ny = nny / nLen;
+      target.nz = nnz / nLen;
 
-      existing.weight = Math.min(36, totalW);
-      if (existing.lastKeyframeId !== keyframeId) {
-        existing.viewCount = Math.min(64, existing.viewCount + 1);
+      target.weight = Math.min(36, totalW);
+      if (target.lastKeyframeId !== keyframeId) {
+        target.viewCount = Math.min(64, target.viewCount + 1);
       }
       if (isContour) {
-        existing.edgeScore = Math.min(1, existing.edgeScore + 0.55);
+        target.edgeScore = Math.min(1, target.edgeScore + 0.55);
       } else {
-        existing.edgeScore *= 0.92;
+        target.edgeScore *= 0.92;
       }
-      existing.lastKeyframeId = keyframeId;
+      target.lastKeyframeId = keyframeId;
       return;
     }
 
     if (this.cells.size >= this.maxCells) return;
 
-    const nLen = Math.hypot(nx, ny, nz) || 1;
     this.cells.set(key, {
       key,
       ix,
@@ -170,9 +205,9 @@ export class SpatialCubeGrid {
       r,
       g,
       b,
-      nx: nx / nLen,
-      ny: ny / nLen,
-      nz: nz / nLen,
+      nx: nnxIn,
+      ny: nnyIn,
+      nz: nnzIn,
       radius: surfelRadius,
       weight: obsW,
       viewCount: 1,

@@ -4,6 +4,7 @@ import { SpatialViewport, type CameraPreset } from './scene/SpatialViewport';
 import { SpatialVisionEngine } from './vision/spatialVisionEngine';
 import { CalibrationFeedGenerator } from './vision/calibrationFeed';
 import { isMobileBrowser, MobileGyroTracker } from './vision/mobileGyroTracker';
+import { FaceMeshGenerator } from './vision/faceMeshGenerator';
 import { ViewfinderOverlay } from './components/ViewfinderOverlay';
 import { ControlDock } from './components/ControlDock';
 import { PanoramaRingOverlay } from './components/PanoramaRingOverlay';
@@ -14,6 +15,7 @@ import type {
   CameraSourceState,
   ColorMode,
   DepthFrame,
+  FaceGenState,
   GyroReading,
   NeuralDepthState,
   RenderMode,
@@ -37,6 +39,7 @@ const INITIAL_CONFIG: ScanConfig = {
   mirrorWebcam: false,
   isScanningSpace: false,
   scan360Type: 'none',
+  faceGenMode: false,
   objectRadius: 1.9,
   objectDepthCutoff: 0.36,
   eraserActive: false,
@@ -82,6 +85,9 @@ export default function App() {
   const lastFusedPoseRef = useRef<CameraPose | null>(null);
   const latestFrameRef = useRef<DepthFrame | null>(null);
   const latestGyroUsedRef = useRef(false);
+  const faceGenRef = useRef<FaceMeshGenerator | null>(null);
+  const droppedFastLocalRef = useRef(0);
+  const lastDropCountTimeRef = useRef(0);
 
   const isMobile = useMemo(() => isMobileBrowser(), []);
 
@@ -100,6 +106,13 @@ export default function App() {
     progress: 0,
     backend: 'none',
     latencyMs: 0,
+  });
+  const [faceState, setFaceState] = useState<FaceGenState>({
+    status: 'idle',
+    faceDetected: false,
+    landmarkCount: 0,
+    triangleCount: 0,
+    expression: 'Neutral',
   });
 
   const [gyroReading, setGyroReading] = useState<GyroReading>({
@@ -144,7 +157,10 @@ export default function App() {
     contourFitScore: 0,
     contourAcceptedCount: 0,
     contourRejectedCount: 0,
+    droppedFastCount: 0,
     anchoredEdgeCount: 0,
+    meshTriangleCount: 0,
+    meshReductionPct: 0,
     roomDimensions: null,
   });
 
@@ -190,7 +206,10 @@ export default function App() {
           contourFitScore: info.contourFitScore,
           contourAcceptedCount: info.contourAcceptedCount,
           contourRejectedCount: info.contourRejectedCount,
+          droppedFastCount: Math.max(prev.droppedFastCount, info.droppedFastCount + droppedFastLocalRef.current),
           anchoredEdgeCount: info.anchoredEdgeCount,
+          meshTriangleCount: info.meshTriangleCount,
+          meshReductionPct: info.meshReductionPct,
           roomDimensions: info.roomDimensions,
         }));
       }
@@ -201,15 +220,53 @@ export default function App() {
 
     return () => {
       viewport.dispose();
+      faceGenRef.current?.dispose();
+      faceGenRef.current = null;
       viewportRef.current = null;
       engineRef.current = null;
     };
   }, []);
 
+  // Lazy-initialize MediaPipe Face Landmarker when Face Gen mode is enabled
+  useEffect(() => {
+    if (!config.faceGenMode) return;
+    if (!faceGenRef.current) {
+      faceGenRef.current = new FaceMeshGenerator();
+    }
+    const gen = faceGenRef.current;
+    const st = gen.getStatus();
+    if (st.status === 'ready') {
+      setFaceState((prev) => ({
+        ...prev,
+        status: 'ready',
+        triangleCount: st.triangleCount,
+      }));
+      return;
+    }
+    setFaceState((prev) => ({ ...prev, status: 'loading' }));
+    void gen
+      .ensureInitialized()
+      .then(() => {
+        const readySt = gen.getStatus();
+        setFaceState((prev) => ({
+          ...prev,
+          status: readySt.status,
+          triangleCount: readySt.triangleCount,
+        }));
+      })
+      .catch((err) => {
+        setFaceState((prev) => ({
+          ...prev,
+          status: 'error',
+          message: err instanceof Error ? err.message : 'Face Gen init failed',
+        }));
+      });
+  }, [config.faceGenMode]);
+
   // Background AI Neural Depth Worker (Depth Anything V2 via Transformers.js)
   useEffect(() => {
     const isFeed = cameraState === 'active' || cameraState === 'calibration';
-    if (!isFeed || !config.useNeuralDepth) return;
+    if (!isFeed || !config.useNeuralDepth || config.faceGenMode) return;
 
     if (!neuralWorkerRef.current) {
       const worker = new Worker(
@@ -342,7 +399,7 @@ export default function App() {
       setNeuralDepth((prev) => ({ ...prev, status: 'loading', progress: 5 }));
       worker.postMessage({ type: 'LOAD' });
     }
-  }, [cameraState, config.useNeuralDepth]);
+  }, [cameraState, config.useNeuralDepth, config.faceGenMode]);
 
   useEffect(() => {
     return () => {
@@ -546,6 +603,55 @@ export default function App() {
       if (!source) return;
 
       const cfg = configRef.current;
+
+      // Dedicated MediaPipe 3D Face Gen pipeline (478 landmarks, 854 triangles, expressions)
+      if (cfg.faceGenMode) {
+        const gen = faceGenRef.current;
+        if (gen) {
+          const st = gen.getStatus();
+          if (st.status === 'ready') {
+            const faceRes = gen.processFrame(
+              source,
+              now,
+              cfg.depthScale,
+              cfg.mirrorWebcam
+            );
+            if (faceRes) {
+              viewport.updateFromFaceGen(faceRes);
+              setFaceState({
+                status: 'ready',
+                faceDetected: faceRes.detected,
+                landmarkCount: faceRes.vertexCount,
+                triangleCount: faceRes.triangleCount,
+                expression: faceRes.expression,
+              });
+              setTrackingHealth({
+                status: faceRes.detected ? 'good' : 'bad_position',
+                emoji: faceRes.detected ? '🟢' : '🔴',
+                message: faceRes.detected
+                  ? `Face Gen locked · ${faceRes.expression} (${faceRes.triangleCount} tris)`
+                  : 'Center your face in the camera to sculpt 3D mesh',
+                velocityPx: 0,
+                angularVelocityDeg: 0,
+              });
+            }
+          }
+        }
+        fpsAccumulator += dt;
+        frameCounter++;
+        if (fpsAccumulator >= 0.5) {
+          currentFps = Math.round(frameCounter / fpsAccumulator);
+          fpsAccumulator = 0;
+          frameCounter = 0;
+        }
+        setStats((prev) => ({
+          ...prev,
+          fps: currentFps,
+          livePoints: 478,
+        }));
+        return;
+      }
+
       const currentGyro = isMobile ? gyroTrackerRef.current?.getReading() : undefined;
       const depthFrame = engine.processVideoFrame(source, cfg, currentGyro);
       if (!depthFrame) return;
@@ -553,8 +659,22 @@ export default function App() {
       latestFrameRef.current = depthFrame;
       latestGyroUsedRef.current = Boolean(currentGyro?.available);
 
-      // Dispatch async frame at 224x168 (exact 4:3 ViT patch-14 multiple) ONLY when pipeline is ready and idle
+      // Compute fast-motion guard BEFORE Neural-MVS dispatch or keyframe fusion
+      // Pose tracking continues smoothly so camera orientation stays aware across rapid pans,
+      // while blurred fast frames are dropped before neural triangulation or mesh baking.
+      const angVel = currentGyro?.available
+        ? currentGyro.angularVelocityDegSec
+        : depthFrame.angularVelocityDegSec;
+      const tooFast = depthFrame.motionVelocity > 6.0 || angVel > 44;
+
+      if (tooFast && cfg.isScanningSpace && now - lastDropCountTimeRef.current > 260) {
+        lastDropCountTimeRef.current = now;
+        droppedFastLocalRef.current++;
+      }
+
+      // Dispatch async frame at 224x168 (exact 4:3 ViT patch-14 multiple) ONLY when steady, ready & idle
       if (
+        !tooFast &&
         cfg.useNeuralDepth &&
         neuralStatusRef.current === 'ready' &&
         neuralWorkerRef.current &&
@@ -580,7 +700,7 @@ export default function App() {
 
       // 360-degree angular sector coverage tracking (room or around-object)
       let new360SectorKeyframe = false;
-      if (cfg.scan360Type !== 'none' && cfg.isScanningSpace) {
+      if (cfg.scan360Type !== 'none' && cfg.isScanningSpace && !tooFast) {
         const yawDeg = (((depthFrame.pose.yaw * 180) / Math.PI) % 360 + 360) % 360;
         const sectorIdx = Math.floor(yawDeg / (360 / TOTAL_360_SECTORS)) % TOTAL_360_SECTORS;
         setCurrentSector360(sectorIdx);
@@ -592,8 +712,6 @@ export default function App() {
       }
 
       // Compute green/red tracking health for camera position, velocity & contour fit
-      const angVel = currentGyro?.available ? currentGyro.angularVelocityDegSec : 0;
-      const tooFast = depthFrame.motionVelocity > 16.5 || (isMobile && angVel > 95);
       const hasStrongContours = depthFrame.contourCount >= 14;
       const badPosition =
         depthFrame.avgConfidence < 0.08 &&
@@ -607,7 +725,7 @@ export default function App() {
         setTrackingHealth({
           status: 'too_fast',
           emoji: '🔴',
-          message: 'Too fast — move camera slower',
+          message: `Moving too fast — fast frame dropped (${droppedFastLocalRef.current} skipped), hold steady`,
           velocityPx: depthFrame.motionVelocity,
           angularVelocityDeg: angVel,
         });
@@ -651,7 +769,7 @@ export default function App() {
         cfg.autoKeyframe &&
         now - lastKeyframeTimeRef.current > 1100;
       const shouldQueueKeyframe =
-        manualKeyframePendingRef.current ||
+        (manualKeyframePendingRef.current && !tooFast) ||
         needsFirstAnchor ||
         (isSteady &&
           (new360SectorKeyframe ||
@@ -666,7 +784,8 @@ export default function App() {
       // preventing heuristic CV depth from poisoning Contour Memory while AI weights finish loading.
       const captureSyncCvKeyframe =
         (!cfg.useNeuralDepth || neuralStatusRef.current === 'error') &&
-        shouldQueueKeyframe;
+        shouldQueueKeyframe &&
+        !tooFast;
 
       if (captureSyncCvKeyframe) {
         manualKeyframePendingRef.current = false;
@@ -715,7 +834,10 @@ export default function App() {
         contourFitScore: geoCounts.contourFitScore,
         contourAcceptedCount: geoCounts.contourAcceptedCount,
         contourRejectedCount: geoCounts.contourRejectedCount,
+        droppedFastCount: droppedFastLocalRef.current + geoCounts.droppedFastCount,
         anchoredEdgeCount: geoCounts.anchoredEdgeCount,
+        meshTriangleCount: geoCounts.meshTriangleCount,
+        meshReductionPct: geoCounts.meshReductionPct,
         roomDimensions: geoCounts.roomDimensions,
       });
     };
@@ -758,6 +880,9 @@ export default function App() {
   const handleClearSpace = () => {
     viewportRef.current?.clearAccumulatedSpace();
     engineRef.current?.resetTracking();
+    faceGenRef.current?.reset();
+    droppedFastLocalRef.current = 0;
+    lastDropCountTimeRef.current = 0;
     firstKeyframeCapturedRef.current = false;
     lastFusedPoseRef.current = null;
     lastContourMismatchTimeRef.current = 0;
@@ -778,9 +903,37 @@ export default function App() {
       contourFitScore: 0,
       contourAcceptedCount: 0,
       contourRejectedCount: 0,
+      droppedFastCount: 0,
       anchoredEdgeCount: 0,
+      meshTriangleCount: 0,
+      meshReductionPct: 0,
       roomDimensions: null,
     }));
+  };
+
+  const handleToggleFaceGen = () => {
+    const nextFace = !configRef.current.faceGenMode;
+    setConfig((prev) => ({
+      ...prev,
+      faceGenMode: nextFace,
+      scan360Type: nextFace ? 'none' : prev.scan360Type,
+      mirrorWebcam: nextFace ? true : facingMode === 'user',
+    }));
+    viewportRef.current?.setFaceGenMode(nextFace);
+
+    if (nextFace) {
+      setRenderMode('mesh');
+      viewportRef.current?.setRenderMode('mesh');
+      if (facingMode !== 'user') {
+        setFacingMode('user');
+        setSelectedDeviceId('');
+        if (cameraState === 'active') {
+          void startWebcam({ facing: 'user' });
+        }
+      }
+    } else {
+      setFaceState((prev) => ({ ...prev, faceDetected: false }));
+    }
   };
 
   const handlePruneNoise = () => {
@@ -830,6 +983,7 @@ export default function App() {
       }
       return {
         ...prev,
+        faceGenMode: false,
         scan360Type: nextType,
         isScanningSpace: nextScanning,
       };
@@ -886,28 +1040,42 @@ export default function App() {
   const is360Completed = covered360Count >= TOTAL_360_SECTORS;
 
   // Step-by-step progression: each completed step is removed automatically
-  const remainingSteps = [
-    !isFeedActive && {
-      num: '01',
-      title: 'Connect your camera (or test with Demo Scene)',
-      detail: 'Pick Back or Front camera below and tap Enable Webcam.',
-    },
-    !config.isScanningSpace && stats.keyframeCount === 0 && {
-      num: '02',
-      title: 'Start scanning space',
-      detail: 'Click Scan Space or 360° Scan in the bottom dock to activate tracking.',
-    },
-    stats.keyframeCount < 2 && {
-      num: '03',
-      title: 'Slowly sweep your camera',
-      detail: 'Keep the status 🟢 steady while turning so parallax builds depth keyframes.',
-    },
-    !hasExportedOrSwitchedMode && {
-      num: '04',
-      title: 'Inspect & export 3D space',
-      detail: 'Drag to orbit the 3D view, switch Points / Mesh / Voxels, or download PLY / OBJ.',
-    },
-  ].filter(Boolean) as { num: string; title: string; detail: string }[];
+  const remainingSteps = config.faceGenMode
+    ? ([
+        !isFeedActive && {
+          num: '01',
+          title: 'Start camera for 3D Face Gen',
+          detail: 'Click Start Webcam below to sculpt a 478-landmark 3D face mesh.',
+        },
+        isFeedActive &&
+          !faceState.faceDetected && {
+            num: '02',
+            title: 'Face the camera squarely',
+            detail: 'MediaPipe Face Landmarker builds an 854-triangle mesh with live expressions.',
+          },
+      ].filter(Boolean) as { num: string; title: string; detail: string }[])
+    : ([
+        !isFeedActive && {
+          num: '01',
+          title: 'Connect your camera (or test with Demo Scene)',
+          detail: 'Pick Back or Front camera below and tap Enable Webcam.',
+        },
+        !config.isScanningSpace && stats.keyframeCount === 0 && {
+          num: '02',
+          title: 'Start scanning space',
+          detail: 'Click Scan Space or 360° Scan in the bottom dock to activate tracking.',
+        },
+        stats.keyframeCount < 2 && {
+          num: '03',
+          title: 'Slowly sweep your camera',
+          detail: 'Keep the status 🟢 steady while turning — fast blurred frames are dropped automatically.',
+        },
+        !hasExportedOrSwitchedMode && {
+          num: '04',
+          title: 'Inspect & export unified 3D .OBJ',
+          detail: 'Drag to orbit, click Deduplicate & Reduce, or download one connected .OBJ mesh.',
+        },
+      ].filter(Boolean) as { num: string; title: string; detail: string }[]);
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#080a0f] select-none">
@@ -948,74 +1116,115 @@ export default function App() {
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 font-mono-tabular">
-            <span>
-              {stats.cubeCellCount > 0
-                ? `${stats.cubeCellCount.toLocaleString()} cubes`
-                : `${totalPoints.toLocaleString()} pts`}
-            </span>
-            {stats.contourCellCount > 0 && (
+            {config.faceGenMode ? (
               <>
-                <span aria-hidden="true">·</span>
-                <span className="text-cyan-300/90">
-                  {stats.contourCellCount.toLocaleString()} edges
+                <span className="text-fuchsia-300 font-medium">
+                  Face Gen (MediaPipe)
                 </span>
-              </>
-            )}
-            {(stats.anchoredEdgeCount > 0 || stats.contourFitScore > 0) && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span
-                  className={
-                    stats.contourFitScore >= Math.round(config.minContourFit * 100)
-                      ? 'text-emerald-300'
-                      : 'text-rose-300'
-                  }
-                >
-                  Fit {stats.contourFitScore}% · {stats.anchoredEdgeCount.toLocaleString()} anchors
-                  {stats.contourRejectedCount > 0 ? ` · ${stats.contourRejectedCount} rejected` : ''}
-                </span>
-              </>
-            )}
-            {config.edgesOnlyMode && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-cyan-300">Edges Only</span>
-              </>
-            )}
-            {stats.roomDimensions && (
-              <>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {stats.roomDimensions.width.toFixed(1)}×{stats.roomDimensions.height.toFixed(1)}×{stats.roomDimensions.depth.toFixed(1)}m
+                  {faceState.faceDetected
+                    ? `${faceState.landmarkCount} landmarks · ${faceState.triangleCount} tris · ${faceState.expression}`
+                    : faceState.status === 'loading'
+                    ? 'Loading FaceLandmarker...'
+                    : 'Waiting for face'}
                 </span>
+                {isFeedActive && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{stats.fps} fps</span>
+                  </>
+                )}
               </>
-            )}
-            <span aria-hidden="true">·</span>
-            <span>{stats.keyframeCount} keyframes</span>
-            {isFeedActive && (
+            ) : (
               <>
-                <span aria-hidden="true">·</span>
-                <span>{stats.fps} fps</span>
-                {config.useNeuralDepth && (
+                <span>
+                  {stats.cubeCellCount > 0
+                    ? `${stats.cubeCellCount.toLocaleString()} cubes`
+                    : `${totalPoints.toLocaleString()} pts`}
+                </span>
+                {stats.meshTriangleCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-emerald-300">
+                      {stats.meshTriangleCount.toLocaleString()} tris
+                      {stats.meshReductionPct > 0 ? ` (-${stats.meshReductionPct}% dupes)` : ''}
+                    </span>
+                  </>
+                )}
+                {stats.contourCellCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-cyan-300/90">
+                      {stats.contourCellCount.toLocaleString()} edges
+                    </span>
+                  </>
+                )}
+                {(stats.anchoredEdgeCount > 0 || stats.contourFitScore > 0) && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span
                       className={
-                        neuralDepth.status === 'ready'
+                        stats.contourFitScore >= Math.round(config.minContourFit * 100)
                           ? 'text-emerald-300'
-                          : 'text-amber-300/90'
+                          : 'text-rose-300'
                       }
                     >
-                      {neuralDepth.status === 'ready'
-                        ? `Neural-MVS (${neuralDepth.backend})${
-                            stats.alignmentResidualCm > 0
-                              ? ` · ICP ${stats.alignmentResidualCm.toFixed(1)}cm`
-                              : ''
-                          }`
-                        : neuralDepth.status === 'loading'
-                        ? `AI Loading ${neuralDepth.progress}%`
-                        : 'CV Depth'}
+                      Fit {stats.contourFitScore}% · {stats.anchoredEdgeCount.toLocaleString()} anchors
+                      {stats.contourRejectedCount > 0 ? ` · ${stats.contourRejectedCount} rejected` : ''}
                     </span>
+                  </>
+                )}
+                {stats.droppedFastCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-amber-300">
+                      {stats.droppedFastCount} fast dropped
+                    </span>
+                  </>
+                )}
+                {config.edgesOnlyMode && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-cyan-300">Edges Only</span>
+                  </>
+                )}
+                {stats.roomDimensions && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {stats.roomDimensions.width.toFixed(1)}×{stats.roomDimensions.height.toFixed(1)}×{stats.roomDimensions.depth.toFixed(1)}m
+                    </span>
+                  </>
+                )}
+                <span aria-hidden="true">·</span>
+                <span>{stats.keyframeCount} keyframes</span>
+                {isFeedActive && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{stats.fps} fps</span>
+                    {config.useNeuralDepth && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={
+                            neuralDepth.status === 'ready'
+                              ? 'text-emerald-300'
+                              : 'text-amber-300/90'
+                          }
+                        >
+                          {neuralDepth.status === 'ready'
+                            ? `Neural-MVS (${neuralDepth.backend})${
+                                stats.alignmentResidualCm > 0
+                                  ? ` · ICP ${stats.alignmentResidualCm.toFixed(1)}cm`
+                                  : ''
+                              }`
+                            : neuralDepth.status === 'loading'
+                            ? `AI Loading ${neuralDepth.progress}%`
+                            : 'CV Depth'}
+                        </span>
+                      </>
+                    )}
                   </>
                 )}
               </>
@@ -1024,7 +1233,7 @@ export default function App() {
         </div>
 
         {/* Live Camera Position & Velocity Indicator (🟢 / 🔴) */}
-        {isFeedActive && (isMobile || config.isScanningSpace) && (
+        {isFeedActive && (isMobile || config.isScanningSpace || config.faceGenMode) && (
           <div className="flex items-center gap-2 text-xs font-medium">
             <span aria-hidden="true">{trackingHealth.emoji}</span>
             <span
@@ -1088,7 +1297,7 @@ export default function App() {
       </header>
 
       {/* 360-Degree Sector Coverage Ring */}
-      {isFeedActive && config.scan360Type !== 'none' && (
+      {isFeedActive && !config.faceGenMode && config.scan360Type !== 'none' && (
         <PanoramaRingOverlay
           mode={config.scan360Type}
           sectors={sectors360}
@@ -1099,7 +1308,7 @@ export default function App() {
       )}
 
       {/* Top-Right Collapsible Optical Flow / Depth Viewfinder */}
-      <ViewfinderOverlay frame={latestFrame} active={isFeedActive} />
+      <ViewfinderOverlay frame={latestFrame} active={isFeedActive && !config.faceGenMode} />
 
       {/* About & Architecture Credits Modal */}
       <AboutModal open={aboutOpen} onClose={() => setAboutOpen(false)} />
@@ -1133,6 +1342,8 @@ export default function App() {
         onColorModeChange={handleColorModeChange}
         config={config}
         onConfigChange={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}
+        onToggleFaceGen={handleToggleFaceGen}
+        faceState={faceState}
         onSelect360Type={handleSelect360Type}
         onCaptureKeyframe={handleCaptureKeyframe}
         onClearSpace={handleClearSpace}
@@ -1148,7 +1359,7 @@ export default function App() {
         onRefineSpace={handleRefineSpace}
         onUndoKeyframe={handleUndoKeyframe}
         neuralDepth={neuralDepth}
-        hasData={totalPoints > 0 || stats.cubeCellCount > 0}
+        hasData={totalPoints > 0 || stats.cubeCellCount > 0 || faceState.faceDetected}
       />
     </div>
   );

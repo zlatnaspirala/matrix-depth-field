@@ -178,6 +178,7 @@ npm run build
 | **AliceVision / Meshroom** | AliceVision Association | Multi-view geometric consistency scoring, bilateral normal refinement, and surface meshing philosophy (MPL-2.0) | [Website](https://alicevision.org/) |
 | **JSFeat (`jsfeat`)** | Eugene Zatepyakin | MIT-licensed FAST corner detector & rotated 256-bit ORB descriptor extraction for frame-to-frame & loop-closure tracking | [GitHub](https://github.com/inspirit/jsfeat) |
 | **ml-matrix** | Michaël Zasso (`mljs`) | MIT-licensed Singular Value Decomposition (SVD) powering 3D-3D Kabsch RANSAC rigid pose registration | [GitHub](https://github.com/mljs/matrix) |
+| **MediaPipe Tasks Vision** | Google MediaPipe | Apache-2.0 `FaceLandmarker` driving 478-landmark, 854-triangle 3D Face Gen with 52 blendshape expressions | [GitHub](https://github.com/google-ai-edge/mediapipe) |
 | **Spark (`@sparkjsdev/spark`)** | World Labs | Real-time WebGL2 **2D/3D Gaussian Splatting** renderer (`SparkRenderer`, `PackedSplats`, `SplatMesh`) with radial depth sorting | [GitHub](https://github.com/sparkjsdev/spark) |
 | **Transformers.js (`@huggingface/transformers`)** | Hugging Face | Client-side ONNX Runtime Web execution supporting WebGPU (`fp16`) and WebAssembly (`q8`) directly inside browser Web Workers | [GitHub](https://github.com/huggingface/transformers.js) |
 | **Three.js** | Three.js Authors | WebGL2 spatial viewport, OrbitControls, studio lighting/PMREM environment, instanced cubes, and raycasting | [Website](https://threejs.org/) |

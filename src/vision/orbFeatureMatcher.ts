@@ -507,7 +507,8 @@ export class OrbFeatureMatcher {
       candidateIndices.add(angularRanked[i].idx);
     }
 
-    // Lowe-ratio Hamming matching (keeping best match per current feature across candidate keyframes)
+    // Per-keyframe Lowe-ratio Hamming matching so overlapping neighboring keyframes
+    // observing the same corner never suppress each other's valid matches!
     const pairs: CorrPair[] = [];
     let matchedEarlyLoopKf = false;
 
@@ -515,53 +516,65 @@ export class OrbFeatureMatcher {
       const f = features[fi];
       const dA = f.descriptor;
 
-      let bestDist = 256;
-      let secondDist = 256;
-      let bestKf: OrbKeyframe | null = null;
-      let bestIdxInKf = -1;
-      let bestKfIsLoop = false;
+      let chosenDist = 256;
+      let chosenRatio = 1.0;
+      let chosenKf: OrbKeyframe | null = null;
+      let chosenIdxInKf = -1;
+      let chosenKfIsLoop = false;
 
       for (const kfIdx of candidateIndices) {
         const kf = this.keyframes[kfIdx];
+        if (kf.count < 2) continue;
         const kfDescs = kf.descriptors;
         const isLoopKf = kfIdx <= Math.max(0, nKfs - 6);
+
+        let kfBest = 256;
+        let kfSecond = 256;
+        let kfBestIdx = -1;
 
         for (let kj = 0; kj < kf.count; kj++) {
           const base = kj * ORB_DESC_BYTES;
           let dist = 0;
-          // Unrolled 32-byte Hamming distance with early bailout
           for (let b = 0; b < ORB_DESC_BYTES; b++) {
             dist += POPCOUNT_8[dA[b] ^ kfDescs[base + b]];
-            if (dist >= secondDist) break;
+            if (dist >= kfSecond) break;
           }
-          if (dist < bestDist) {
-            secondDist = bestDist;
-            bestDist = dist;
-            bestKf = kf;
-            bestIdxInKf = kj;
-            bestKfIsLoop = isLoopKf;
-          } else if (dist < secondDist) {
-            secondDist = dist;
+          if (dist < kfBest) {
+            kfSecond = kfBest;
+            kfBest = dist;
+            kfBestIdx = kj;
+          } else if (dist < kfSecond) {
+            kfSecond = dist;
+          }
+        }
+
+        if (kfBestIdx >= 0 && kfBest <= 64 && (kfBest < kfSecond * 0.80 || kfBest <= 34)) {
+          if (kfBest < chosenDist) {
+            chosenDist = kfBest;
+            chosenRatio = kfBest / Math.max(1, kfSecond);
+            chosenKf = kf;
+            chosenIdxInKf = kfBestIdx;
+            chosenKfIsLoop = isLoopKf;
           }
         }
       }
 
-      if (bestKf && bestDist <= 66 && (bestDist < secondDist * 0.84 || bestDist <= 36)) {
+      if (chosenKf && chosenIdxInKf >= 0 && (chosenRatio < 0.80 || chosenDist <= 34)) {
         pairs.push({
           px: f.camX,
           py: f.camY,
           pz: f.camZ,
-          qx: bestKf.worldX[bestIdxInKf],
-          qy: bestKf.worldY[bestIdxInKf],
-          qz: bestKf.worldZ[bestIdxInKf],
+          qx: chosenKf.worldX[chosenIdxInKf],
+          qy: chosenKf.worldY[chosenIdxInKf],
+          qz: chosenKf.worldZ[chosenIdxInKf],
           rx: f.rayX,
           ry: f.rayY,
           rz: f.rayZ,
-          rwx: bestKf.rayWorldX[bestIdxInKf],
-          rwy: bestKf.rayWorldY[bestIdxInKf],
-          rwz: bestKf.rayWorldZ[bestIdxInKf],
+          rwx: chosenKf.rayWorldX[chosenIdxInKf],
+          rwy: chosenKf.rayWorldY[chosenIdxInKf],
+          rwz: chosenKf.rayWorldZ[chosenIdxInKf],
         });
-        if (bestKfIsLoop) matchedEarlyLoopKf = true;
+        if (chosenKfIsLoop) matchedEarlyLoopKf = true;
       }
     }
 
@@ -578,8 +591,8 @@ export class OrbFeatureMatcher {
     // 140-iteration RANSAC:
     // Use scale-invariant spherical bearing rays in room-pan mode (immune to Wall1->Wall2 depth scale shifts),
     // and full 3D-3D rigid Kabsch when orbiting around an object.
-    const cosAngleThresh = Math.cos((3.8 * Math.PI) / 180); // ~0.9978
-    const inlierThresh = 0.34;
+    const cosAngleThresh = Math.cos((3.2 * Math.PI) / 180); // ~0.9984
+    const inlierThresh = 0.30;
     const inlierThresh2 = inlierThresh * inlierThresh;
     let bestInliers: number[] = [];
     let bestErrSum = Infinity;
