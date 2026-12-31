@@ -774,90 +774,20 @@ export class SpatialVisionEngine {
   }
 
   private computeArchitecturalRoomDepth(w: number, h: number, pBlend: number): void {
-    const ceilMinY = Math.floor(h * 0.12);
-    const ceilMaxY = Math.floor(h * 0.38);
-    const floorMinY = Math.floor(h * 0.62);
-    const floorMaxY = Math.floor(h * 0.88);
-    const midMinY = Math.floor(h * 0.24);
-    const midMaxY = Math.floor(h * 0.76);
-
-    for (let x = 0; x < w; x++) {
-      let bestCeilY = Math.floor(h * 0.22);
-      let bestCeilScore = 0.045;
-      for (let y = ceilMinY; y <= ceilMaxY; y++) {
-        const s = Math.abs(this.gradY[y * w + x]);
-        if (s > bestCeilScore) {
-          bestCeilScore = s;
-          bestCeilY = y;
-        }
-      }
-      this.ceilingSeamRow[x] = bestCeilY;
-
-      let bestFloorY = Math.floor(h * 0.72);
-      let bestFloorScore = 0.045;
-      for (let y = floorMinY; y <= floorMaxY; y++) {
-        const s = Math.abs(this.gradY[y * w + x]);
-        if (s > bestFloorScore) {
-          bestFloorScore = s;
-          bestFloorY = y;
-        }
-      }
-      this.floorSeamRow[x] = bestFloorY;
-
-      let vEnergy = 0;
-      for (let y = midMinY; y <= midMaxY; y += 2) {
-        const idx = y * w + x;
-        const gx = Math.abs(this.gradX[idx]);
-        const gy = Math.abs(this.gradY[idx]);
-        if (gx > gy * 1.4 && gx > 0.06) {
-          vEnergy += gx;
-        }
-      }
-      this.colCornerScore[x] = vEnergy / ((midMaxY - midMinY) * 0.5);
-    }
-
-    this.smoothArray1D(this.ceilingSeamRow, 9);
-    this.smoothArray1D(this.floorSeamRow, 9);
-    this.smoothArray1D(this.colCornerScore, 4);
-
-    let cornerX = w * 0.5;
-    let peakCorner = 0.025;
-    for (let x = Math.floor(w * 0.22); x <= Math.floor(w * 0.78); x++) {
-      if (this.colCornerScore[x] > peakCorner) {
-        peakCorner = this.colCornerScore[x];
-        cornerX = x;
-      }
-    }
-
+    // Unbiased planar depth fallback: rely solely on real optical-flow parallax and
+    // subtle local edge detail instead of forcing synthetic ceiling/floor wedges.
+    const baseDepth = 0.5;
     for (let y = 0; y < h; y++) {
-      const ny = y / Math.max(1, h - 1);
+      const row = y * w;
       for (let x = 0; x < w; x++) {
-        const idx = y * w + x;
-        const ceilY = this.ceilingSeamRow[x];
-        const floorY = this.floorSeamRow[x];
-
-        const distFromCorner = Math.abs(x - cornerX) / w;
-        const wallFold = 0.3 + distFromCorner * 0.24;
-
-        let layoutDepth = wallFold;
-        if (y < ceilY) {
-          const t = (ceilY - y) / Math.max(8, ceilY);
-          layoutDepth = wallFold + t * 0.36;
-        } else if (y > floorY) {
-          const t = (y - floorY) / Math.max(8, h - floorY);
-          layoutDepth = wallFold + t * 0.44;
-        }
-
+        const idx = row + x;
         const regEdge = this.smoothSharpness[idx];
-        const lowerForeground = ny > 0.38 ? (ny - 0.38) * 0.22 : 0;
-        const foregroundPop = Math.min(0.22, regEdge * 0.18 + lowerForeground * regEdge);
-
-        const baseDepth = layoutDepth + foregroundPop;
-        const pDiff = Math.max(-0.14, Math.min(0.18, this.parallaxDepth[idx] - 0.45));
-        const combined = baseDepth + pDiff * pBlend;
+        const pDiff = Math.max(-0.22, Math.min(0.24, this.parallaxDepth[idx] - 0.5));
+        const detailOffset = (regEdge - 0.15) * 0.06;
+        const combined = baseDepth + pDiff * pBlend + detailOffset;
 
         this.rawDepth[idx] = Math.max(0.08, Math.min(0.95, combined));
-        this.confidence[idx] = Math.min(1, 0.48 + regEdge * 0.32 + pBlend * 0.2);
+        this.confidence[idx] = Math.min(1, 0.38 + regEdge * 0.32 + pBlend * 0.25);
       }
     }
   }

@@ -989,7 +989,7 @@ export class MultiViewAligner {
         // Reject dark border vignettes, flying silhouette ribbons, and extreme grazing surfaces
         const i4 = idx * 4;
         const luma = (rgba[i4] + rgba[i4 + 1] + rgba[i4 + 2]) / 765;
-        const borderMargin = px < 2 || px >= w - 2 || py < 2 || py >= h - 2;
+        const borderMargin = px < 2 || px >= w - 2 || py < 4 || py >= h - 4;
 
         if (unilateralJump > 0.048 || totalSpanJump > 0.12 || cosTheta < 0.24 || borderMargin || luma < 0.015) {
           outConfidence[pCount] = 0;

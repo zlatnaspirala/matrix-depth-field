@@ -132,6 +132,15 @@ export function buildUnifiedReducedMesh(grid: SpatialCubeGrid): UnifiedReducedMe
 
   // Stage 2: Curvature & Planarity-Aware Adaptive Reduction
   // Smooth planar areas merge into 2x or 3x buckets; corners & structural contours stay at 1x!
+  // Compute vertical bounds so plane='Y' is reserved strictly for true horizontal floors/ceilings.
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let ci = 0; ci < cleanCells.length; ci++) {
+    const cy = cleanCells[ci].y;
+    if (cy < minY) minY = cy;
+    if (cy > maxY) maxY = cy;
+  }
+
   const planarFactor = cleanCells.length > 28_000 ? 3 : 2;
   const mergedBuckets = new Map<string, MergedVertex>();
   const vertices: MergedVertex[] = [];
@@ -157,20 +166,25 @@ export function buildUnifiedReducedMesh(grid: SpatialCubeGrid): UnifiedReducedMe
     const ax = Math.abs(cell.nx);
     const ay = Math.abs(cell.ny);
     const az = Math.abs(cell.nz);
+    const isTrueHorizontal =
+      ay >= 0.82 &&
+      ((cell.ny > 0 && cell.y <= minY + 0.35) ||
+        (cell.ny < 0 && cell.y >= maxY - 0.35));
+
     let plane: 'X' | 'Y' | 'Z' = 'Z';
     let iu = cell.ix;
     let iv = cell.iy;
     let id = cell.iz;
-    if (ax > az && ax >= ay) {
-      plane = 'X';
-      iu = cell.iz;
-      iv = cell.iy;
-      id = cell.ix;
-    } else if (ay > ax && ay > az) {
+    if (isTrueHorizontal) {
       plane = 'Y';
       iu = cell.ix;
       iv = cell.iz;
       id = cell.iy;
+    } else if (ax >= az) {
+      plane = 'X';
+      iu = cell.iz;
+      iv = cell.iy;
+      id = cell.ix;
     }
 
     const bu = Math.round(iu / stepFactor) * stepFactor;
@@ -292,6 +306,16 @@ export function buildUnifiedReducedMesh(grid: SpatialCubeGrid): UnifiedReducedMe
     const area2 = Math.hypot(cx, cy, cz);
     if (area2 < s * s * 0.08) return;
 
+    // Reject triangles oriented nearly perpendicular to their vertex surface normals
+    // (prevents fake horizontal shelves/fins from forming on vertical walls)
+    const avgNx = a.nx + b.nx + c.nx;
+    const avgNy = a.ny + b.ny + c.ny;
+    const avgNz = a.nz + b.nz + c.nz;
+    const avgNLen = Math.hypot(avgNx, avgNy, avgNz);
+    if (avgNLen < 1e-4) return;
+    const normalDot = (cx * avgNx + cy * avgNy + cz * avgNz) / (area2 * avgNLen);
+    if (Math.abs(normalDot) < 0.52) return;
+
     // Canonical duplicate-triangle prevention
     let i0 = a.index;
     let i1 = b.index;
@@ -307,10 +331,7 @@ export function buildUnifiedReducedMesh(grid: SpatialCubeGrid): UnifiedReducedMe
     triSet.add(tKey);
 
     // Orient triangle normal consistently with average surfel normal
-    const avgNx = a.nx + b.nx + c.nx;
-    const avgNy = a.ny + b.ny + c.ny;
-    const avgNz = a.nz + b.nz + c.nz;
-    if (cx * avgNx + cy * avgNy + cz * avgNz < 0) {
+    if (normalDot < 0) {
       indicesList.push(i0, i2, i1);
     } else {
       indicesList.push(i0, i1, i2);
@@ -339,11 +360,13 @@ export function buildUnifiedReducedMesh(grid: SpatialCubeGrid): UnifiedReducedMe
     }
   }
 
-  // Stage 4: Bridge orthogonal wall corners (connect X-wall <-> Z-wall <-> Y-floor/ceiling into ONE OBJ!)
+  // Stage 4: Bridge orthogonal vertical wall corners (connect X-wall <-> Z-wall into ONE OBJ!)
+  // Restrict bridging to vertical walls so horizontal shelves never stitch onto wall surfaces.
   const bridgeDist = s * planarFactor * 2.6;
   const bridgeDist2 = bridgeDist * bridgeDist;
   for (let i = 0; i < vertices.length; i++) {
     const a = vertices[i];
+    if (a.plane === 'Y') continue;
     const hx = Math.round(a.x / hashStep);
     const hy = Math.round(a.y / hashStep);
     const hz = Math.round(a.z / hashStep);
@@ -360,7 +383,7 @@ export function buildUnifiedReducedMesh(grid: SpatialCubeGrid): UnifiedReducedMe
           if (!list) continue;
           for (let j = 0; j < list.length; j++) {
             const cand = list[j];
-            if (cand.index === a.index || cand.plane === a.plane) continue;
+            if (cand.index === a.index || cand.plane === a.plane || cand.plane === 'Y') continue;
             const d2 =
               (cand.x - a.x) ** 2 + (cand.y - a.y) ** 2 + (cand.z - a.z) ** 2;
             if (d2 < d1Best) {

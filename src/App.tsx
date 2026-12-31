@@ -540,21 +540,27 @@ export default function App() {
   );
 
   const stopFeed = useCallback(() => {
+    const latest = latestFrameRef.current;
+    const cfg = configRef.current;
+    const hasReliableDepth =
+      latest !== null &&
+      (latest.isNeuralSynced || !cfg.useNeuralDepth || cameraState === 'calibration');
     if (
       (viewportRef.current?.getCubeCellCount() ?? 0) === 0 &&
-      latestFrameRef.current &&
+      hasReliableDepth &&
+      latest &&
       viewportRef.current
     ) {
       viewportRef.current.flushLatestFrameFallback(
-        latestFrameRef.current,
-        configRef.current,
+        latest,
+        cfg,
         latestGyroUsedRef.current
       );
     }
     stopMediaStream();
     setCameraState('idle');
     setConfig((prev) => ({ ...prev, isScanningSpace: false }));
-  }, [stopMediaStream]);
+  }, [cameraState, stopMediaStream]);
 
   const startCalibrationRig = useCallback(() => {
     stopMediaStream();
